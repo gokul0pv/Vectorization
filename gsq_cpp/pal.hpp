@@ -20,6 +20,7 @@
 // squared RGB error + lam * bits, the bits estimated from the live model:
 // each neighbour colour, the nearest seen colour, or the exact colour.
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -128,6 +129,11 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
     std::vector<std::array<uint8_t, 3>> cols;
     std::vector<int32_t> lookup;                 // packed rgb -> id + 1 (encoder)
     if (!IO::DEC) lookup.assign(size_t(1) << 24, 0);
+    // lossy encoder: colour ids bucketed on a 32^3 grid (8 levels per cell) so the
+    // nearest seen colour is an exact shell search, not a scan of every colour
+    constexpr int GS = 3, GN = 256 >> GS;
+    std::vector<std::vector<int32_t>> grid(!IO::DEC && lam > 0 ? size_t(GN * GN * GN) : 0);
+    auto gcell = [&](int r, int g, int b) { return size_t(((r >> GS) * GN + (g >> GS)) * GN + (b >> GS)); };
     std::vector<uint8_t> how(size_t(H * W), 0);  // 0..5 neighbour j, 6 seen, 7 new
     std::vector<int32_t> run(size_t(H * W), 0);  // pixels to the left with the same id
     auto at = [&](int64_t y, int64_t x) -> int32_t { return (y < 0 || x < 0 || x >= W) ? -1 : id[y * W + x]; };
@@ -195,9 +201,9 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
             const int pr0 = pred[0], pg = pred[1], pb = pred[2];
 
             // the three kinds of decision, as functions of the IO (real or cost estimate)
-            auto cands = [&](auto& io2, int want) {
+            auto cand_pred = [&](int k, Model::Pred& P) {   // "is it neighbour k?" (pure)
                 uint64_t ctx[9];
-                for (int k = 0; k < nc; ++k) {
+                {
                     const int32_t ck = cand[k];
                     ctx[0] = hv({1, k, p6});
                     ctx[1] = hv({2, k, p6, hW, hN});
@@ -209,7 +215,17 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
                     ctx[7] = hv({8, k, ck, w});
                     ctx[8] = hv({9, k, rN, p6, hNE});
                     const int mix = k * 64 + p6, mix2 = 384 + (k * HB + hW) * HB + hN;
-                    if (cbit(M, io2, ctx, 9, mix, k < 6 ? mix : -1, mix2, int(want == k))) return k;
+                    M.predict(P, ctx, 9, mix, k < 6 ? mix : -1, mix2);
+                }
+            };
+            auto cands = [&](auto& io2, int want) {
+                using IO2 = std::decay_t<decltype(io2)>;
+                for (int k = 0; k < nc; ++k) {
+                    Model::Pred P;
+                    cand_pred(k, P);
+                    const int y = io2.bit(P.p1, IO2::DEC ? 0 : int(want == k));
+                    if constexpr (!std::is_same_v<IO2, CostIO>) M.update(P, y);
+                    if (y) return k;
                 }
                 return -1;
             };
@@ -320,25 +336,51 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
                     double best = 1e300;
                     int bw = want;
                     int32_t bt = target;
+                    // one prediction per neighbour (CostIO never updates the model, so
+                    // "is it k" costs the "no"s before k plus "yes" at k, summed in order)
                     double pre = 0;   // bits of "no" for the neighbours before k
                     for (int k = 0; k < nc; ++k) {
-                        CostIO ce;
-                        cands(ce, k);
-                        const double j = double(err(px, cand[k])) + lam * ce.bits;
+                        Model::Pred P;
+                        cand_pred(k, P);
+                        const double j = double(err(px, cand[k])) + lam * (pre + gsmix::cost_tab()[size_t(P.p1)]);
                         if (j < best) { best = j; bw = k; bt = -1; }
+                        pre += gsmix::cost_tab()[size_t(4096 - P.p1)];
                     }
-                    CostIO none;
-                    cands(none, -1);
-                    pre = none.bits;
                     if (ns > 0) {   // nearest seen colour that is not a neighbour's
                         int32_t s = -1;
                         int64_t se = INT64_MAX;
-                        for (int32_t c = 0; c < int32_t(ns); ++c) {
-                            bool isn = false;
-                            for (int k = 0; k < nc; ++k) isn |= cand[k] == c;
-                            if (isn) continue;
+                        // exact: shells of grid cells around px until no unvisited cell can
+                        // hold a colour as near (ties go to the lower id, as a full scan would)
+                        auto try_col = [&](int32_t c) {
+                            for (int k = 0; k < nc; ++k)
+                                if (cand[k] == c) return;
                             const int64_t e = err(px, c);
-                            if (e < se) { se = e; s = c; }
+                            if (e < se || (e == se && c < s)) { se = e; s = c; }
+                        };
+                        const int c0[3] = {px[0] >> GS, px[1] >> GS, px[2] >> GS};
+                        int64_t work = 0;   // cells looked at; past ns a plain scan is cheaper
+                        for (int r = 0;; ++r) {
+                            for (int a = std::max(c0[0] - r, 0); a <= std::min(c0[0] + r, GN - 1); ++a)
+                                for (int b = std::max(c0[1] - r, 0); b <= std::min(c0[1] + r, GN - 1); ++b) {
+                                    const bool face = std::abs(a - c0[0]) == r || std::abs(b - c0[1]) == r;
+                                    const int step = (face || r == 0) ? 1 : 2 * r;   // inside: only d = c0 -+ r
+                                    for (int d = c0[2] - r; d <= c0[2] + r; d += step) {
+                                        if (d < 0 || d >= GN) continue;
+                                        ++work;
+                                        for (int32_t c : grid[size_t((a * GN + b) * GN + d)]) try_col(c);
+                                    }
+                                }
+                            // nearest a colour outside the visited box can be
+                            int64_t gap = INT64_MAX;
+                            for (int k = 0; k < 3; ++k) {
+                                if (c0[k] - r > 0) gap = std::min<int64_t>(gap, px[k] - ((c0[k] - r) << GS) + 1);
+                                if (c0[k] + r < GN - 1) gap = std::min<int64_t>(gap, ((c0[k] + r + 1) << GS) - px[k]);
+                            }
+                            if (gap == INT64_MAX || (s >= 0 && se < gap * gap)) break;
+                            if (work > ns) {   // sparse colours: finish with a full scan (same answer)
+                                for (int32_t c = 0; c < int32_t(ns); ++c) try_col(c);
+                                break;
+                            }
                         }
                         if (s >= 0) {
                             CostIO ce;
@@ -374,6 +416,7 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
                 if (!IO::DEC) {
                     const uint32_t key = uint32_t(c[0]) << 16 | uint32_t(c[1]) << 8 | c[2];
                     if (!lookup[key]) lookup[key] = cid + 1;
+                    if (!grid.empty()) grid[gcell(c[0], c[1], c[2])].push_back(cid);
                 }
                 how[size_t(i)] = uint8_t(NEW);
             }

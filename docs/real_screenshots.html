@@ -52,19 +52,19 @@ footer { color: var(--muted); font-size: .85rem; border-top: 1px solid var(--lin
 <main>
   <header style="display:grid;gap:12px">
     <div class="eyebrow">Scalar to Vector · real screenshot test · 15 Dec 2026</div>
-    <h1>Same screenshot, about half the file size</h1>
+    <h1>Same screenshot, a third smaller, half on app windows</h1>
     <p class="lede">A new way of packing pictures into files, tested against AVIF, one of the newest and best picture formats in use today. Same picture quality, smaller file.</p>
   </header>
 
   <section class="headline">
-    <div class="stat"><b>9 / 9</b><span>screenshots came out smaller than AVIF</span></div>
-    <div class="stat"><b>≈ 40%</b><span>smaller on average (median 42%)</span></div>
+    <div class="stat"><b>17 / 17</b><span>screenshots came out smaller than AVIF</span></div>
+    <div class="stat"><b>≈ 37%</b><span>smaller on average (median 36%)</span></div>
     <div class="stat"><b>≈ 50%</b><span>smaller on ordinary app windows</span></div>
   </section>
 
   <section>
     <h2>What was tested</h2>
-    <p>Every picture on a computer is stored as a file. Formats like PNG, JPEG and AVIF are different ways of packing the picture so the file is smaller. This project is a new packing method built from scratch. It was given 9 real screenshots taken on a work PC: app windows, settings pages, a window holding a photo, and some glossy logos. Each screenshot was packed both ways at the same picture quality, and the file sizes were compared.</p>
+    <p>Every picture on a computer is stored as a file. Formats like PNG, JPEG and AVIF are different ways of packing the picture so the file is smaller. This project is a new packing method built from scratch. It was given 17 real screenshots taken on a work PC, up to 3840 × 2070 pixels: app windows, settings pages, windows holding large photos, dark toolbars and some glossy logos. Each screenshot was packed both ways at the same picture quality, and the file sizes were compared.</p>
   </section>
 
   <section>
@@ -81,9 +81,9 @@ footer { color: var(--muted); font-size: .85rem; border-top: 1px solid var(--lin
   <section>
     <h2>Where it is not better yet</h2>
     <ul>
-      <li><b>Glossy logos with smooth colour fades</b>: only 2% smaller, about level with AVIF. A smooth fade is neither flat nor photo-like, so neither half of the method is a good fit. This is the next thing to fix.</li>
-      <li><b>Larger screenshots</b>: 5 more (up to 3840 × 2070 pixels) are still being tested. This page shows the first 9.</li>
-      <li><b>Speed</b>: packing a screenshot takes seconds to minutes, while AVIF is much faster. Opening the file is quick.</li>
+      <li><b>Smooth colour fades</b>: glossy logos were only 2% smaller, and a dark toolbar with soft shading 12%. A smooth fade is neither flat nor photo-like, so neither half of the method is a good fit. This is the next thing to fix.</li>
+      <li><b>Windows full of photos</b>: about 30% smaller, against about 50% on plain app windows. One window with two camera pictures was only 11% smaller.</li>
+      <li><b>Speed</b>: packing is now 4× faster than when this test started, but a large screenshot still takes minutes, while AVIF takes about a second. Opening the file is quick.</li>
     </ul>
   </section>
 
@@ -92,14 +92,22 @@ footer { color: var(--muted); font-size: .85rem; border-top: 1px solid var(--lin
 
 <script>
 const rows = [
+  ["Full-screen app window", 3838, 2070, -66.2],
+  ["Wide result banner", 2288, 388, -62.4],
+  ["Tall settings page", 864, 1374, -51.7],
   ["App window, short strip", 970, 148, -50.8],
   ["App window, wide strip", 1436, 164, -49.8],
-  ["Tall settings page", 864, 1374, -51.7],
   ["Large app window", 1658, 1272, -49.0],
   ["Very large app window", 2726, 1516, -42.0],
   ["Plain screen, stored as an exact copy", 1484, 1430, -41.0, "9.3 KB exact vs 15.8 KB for AVIF's best"],
   ["Window holding a photo", 772, 426, -38.1],
+  ["Photo filling the screen", 1260, 912, -34.1],
   ["Wide toolbar strip", 2692, 494, -32.5],
+  ["App window with a large photo", 2290, 1488, -31.6],
+  ["Full-screen editor with a zoomed photo", 3836, 2014, -30.3],
+  ["Editor with a zoomed photo and a side panel", 2302, 1554, -30.1],
+  ["Dark toolbar with soft shading", 2044, 810, -11.9],
+  ["App window with two camera pictures", 2956, 1886, -11.2],
   ["Glossy logos with colour fades", 990, 286, -2.3],
 ];
 const chart = document.getElementById("chart");

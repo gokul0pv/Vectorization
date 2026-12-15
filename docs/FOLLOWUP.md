@@ -612,3 +612,25 @@ Lossless GSP3 vs GSP2: **−7.8% on average** (ui2 −27%, matplotlib bars/scatt
 All Python/C++ round trips are exact (`test_gsp.py`: GSP1, GSP2, GSP3, GSH1; `test_gsr2.py`).
 
 Open question: why GSP3 loses when lossy, and a lossy choice that sees what a new list entry costs later.
+
+## Real screenshots and a 4× faster lossy GSP encoder (15 December)
+
+**Own screenshots** (`exp_shots.py`, numbers only in `results/shots_gsh1.json`; the pictures stay private). Seventeen real screenshots from a work PC, 970×148 up to 3838×2070: app windows, settings pages, windows holding camera photos, a dark toolbar, glossy logos. GSH1 against the AVIF envelope (4:2:0 and 4:4:4), BD-rate:
+
+| Group | Shots | GSH1 vs AVIF |
+|---|---|---|
+| app windows, banners, strips (0% photo tiles) | 8 | −32.5 to −66.2% (mean −50.6%) |
+| windows with photos (27–100% photo tiles) | 6 | −11.2 to −38.1% |
+| smooth shading: glossy logos, dark toolbar | 2 | −2.3%, −11.9% |
+| lossless at every step | 1 | 9.3 KB vs AVIF's best 15.8 KB (no BD range) |
+
+Smaller than AVIF on all 17; mean −37.1%, median −36.1% over the 16 with a BD range. The two shading shots have 5% of pixels one to six levels from their left neighbour, against 2% on the strong app windows: the same weak spot as gradients (neither flat nor photo-like).
+
+**Why the run took hours.** One process per screenshot, smallest first, so the two largest ended alone on one core each (5.2 CPU-hours apiece, 26 of 28 cores idle). `exp_shots.py` now splits work into (screenshot, step or λ) tasks, slowest first, and keeps the same output (identical numbers on a finished shot). Each worker needs about 1 GB on these sizes, which limits the pool to 12–16.
+
+**Lossy GSP was quadratic.** Two changes in `gsq_cpp/pal.hpp`, both encoder-only and bit-exact:
+
+- the nearest seen colour was a scan of every colour so far, per pixel: O(pixels × colours). Colours are now bucketed on a 32³ grid and searched in shells until no unvisited cell can be nearer (ties to the lower id, as the scan did). When colours are sparse the shells grow large, so once more cells than colours have been visited it finishes with the plain scan (same answer); without that fallback λ 1000 was 50–100× slower.
+- "is it neighbour k" re-ran the predictions for neighbours 0..k−1 for every k (O(nc²) model predictions). The model is not updated while costing, so one prediction per neighbour with the "no" costs summed in the same order gives the same doubles.
+
+On 20 pictures plus a crop of the largest screenshot, at λ 0, 0.5, 3, 50 and 1000 and three versions (GSP2/GSP3/default), and two GSH1 steps: **302/302 outputs identical** to the previous build. Time 1158 s → 291 s: λ 0.5 10.1×, λ 3 3.7×, GSH1 3.6×, no case slower. `test_gsp.py` passes; the C++ viewer builds. The two largest screenshots then took 20 minutes with 12 workers, against more than 5 hours before.
