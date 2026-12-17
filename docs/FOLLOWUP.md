@@ -634,3 +634,29 @@ Smaller than AVIF on all 17; mean −37.1%, median −36.1% over the 16 with a B
 - "is it neighbour k" re-ran the predictions for neighbours 0..k−1 for every k (O(nc²) model predictions). The model is not updated while costing, so one prediction per neighbour with the "no" costs summed in the same order gives the same doubles.
 
 On 20 pictures plus a crop of the largest screenshot, at λ 0, 0.5, 3, 50 and 1000 and three versions (GSP2/GSP3/default), and two GSH1 steps: **302/302 outputs identical** to the previous build. Time 1158 s → 291 s: λ 0.5 10.1×, λ 3 3.7×, GSH1 3.6×, no case slower. `test_gsp.py` passes; the C++ viewer builds. The two largest screenshots then took 20 minutes with 12 workers, against more than 5 hours before.
+
+## Smooth fades: where the bits go, and snapped new colours (16 December)
+
+The weak spot is screenshots with smooth shading (glossy logos −2.3% vs AVIF, a shaded toolbar −11.9%). Measured on those two shots, numbers only:
+
+- **Where GSP spends its bits.** Pixels more than 6 levels from both W and N (edges, anti-aliasing on a fade) are 1.4–2.6% of pixels but 58–87% of the bits (7–24 bits each). Pixels 1–6 levels away (the fade itself) are 2–5% of pixels and 9–36% of the bits. On the toolbar shot, 8% of the tiles (5–20% fade pixels mixed with edges) hold 67–72% of all bits.
+- **Sending fade tiles to the transform coder** (`exp_fades.py`: encode_auto also tries the photo mask OR'd with tiles of ≥ 5/10/20% fade pixels): +0.14% and 0.00%. No gain; dropped.
+- **Lossy GSP coded every new colour exactly.** Only neighbours and seen colours could be approximate. Two near-lossless versions were tried (`exp_near.py`, GSP alone, 16 λ × near 0/1/2/3/5/8 on the 18 test screenshots):
+  1. residuals quantised to multiples of 2 near + 1 relative to the prediction (JPEG-LS): the best curve over all (λ, near) is −2.8%, but a fixed near loses on most pictures (+10 to +60% on text). The same anti-aliased colour came out differently each time, so repeats and the match model broke.
+  2. **kept:** a coded flag per new colour; if set, each channel is snapped to the grid of multiples of 2 near + 1 (the prediction too, and the residual is coded in grid steps). The snapped colour depends only on the original, so a repeated colour keeps one id. Best curve −3.2%. Limiting snapping to colours with ≤ 2 or ≤ 8 pixels in the picture was worse (−1.7%, −1.9%).
+  A fixed λ→near rule gave at most −0.5%. Trying near 0, 1 and 2 per λ and keeping the lowest SSE + λ·bits gives −2.3% on the test screenshots (worst +1.9%) and −4.9% / −6.1% on the two weak shots.
+- **Files:** GSP4 / GSP5 = GSP2 / GSP3 + one byte near after the header. `gsq_cpp/pal.hpp` (`walk(..., near, rare)`; near 0 is byte-identical to before: 36/36 files), `gsimg/pal.py` (`encode(..., near=)`), `gsq_view` reads both alone and inside GSH1. `test_gsp.py` covers GSP4/GSP5 and GSH1 with near 2: Python and C++ exact.
+- **Inside GSH1** (`hybrid.encode_auto`: pick the tile mask as before, then try the same mask with near 1 and 2, keep the lowest J; `exp_near_gsh.py`, every step decoded and checked):
+
+| Set | near vs none | better on |
+|---|---|---|
+| synthetic | −0.12% | 3/4 |
+| Qt / matplotlib | −0.49% | 8/8 |
+| Chromium | −0.47% | 2/4 |
+| ClearType | −0.96% | 2/2 |
+| Kodak / open photos | −0.02% / −0.07% | 1/3, 3/3 |
+| own screenshots (5) | −0.48% | 3/5 (worst +0.36%) |
+
+Glossy logos shot: **−2.6%**, so vs AVIF −2.3% → −4.8%. Toolbar shot: −0.25% (−11.9% → −12.1%). Encoding takes 1.1–1.6× as long. The gain is small because GSH1 runs GSP at a low λ (0.015·step²), where snapping is rarely worth it; most of the fade cost is in the edge pixels, which snapping does not touch. Kept on by default (`hybrid.PICK_NEARS = (1, 2)`; `()` turns it off).
+
+Still open: the edge pixels on fades (anti-aliased text and icons over a gradient), which are most of the bits on these shots.

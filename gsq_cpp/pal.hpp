@@ -117,8 +117,20 @@ int64_t code_signed(Model& M, IO& io, int kind, uint64_t c1, uint64_t c2, int64_
 // Returns the number of colours.
 template <class IO>
 int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double lam, int ver = 1,
-             const uint8_t* skip = nullptr, float* pcost = nullptr) {
+             const uint8_t* skip = nullptr, float* pcost = nullptr, int near = 0, int rare = 0) {
     Track<IO> io{io_in};   // pcost (optional, H x W): bits spent on each pixel
+    // near > 0 (GSP4/GSP5): a new colour may be snapped to multiples of Q (per-colour flag);
+    // rare (encoder): only colours with at most this many pixels in the picture (0: any)
+    const int64_t Q = 2 * int64_t(near) + 1;
+    auto clamp8 = [](int64_t v) { return int(v < 0 ? 0 : v > 255 ? 255 : v); };
+    std::vector<uint16_t> cnt(!IO::DEC && near > 0 && rare > 0 ? size_t(1) << 24 : 0, 0);
+    for (int64_t j = 0; !cnt.empty() && j < H * W; ++j) {
+        if (skip && skip[j]) continue;
+        uint16_t& c = cnt[size_t(rgb[j * 3]) << 16 | size_t(rgb[j * 3 + 1]) << 8 | rgb[j * 3 + 2]];
+        if (c < 65535) ++c;
+    }
+    std::vector<uint8_t> crs(size_t(H * W), 0);   // 1: this pixel's new colour was snapped
+    int last_coarse = 0;
     Model M;
     const bool v2 = ver >= 2;   // GSP2+: match model; GSP3: MED prediction of new colours
     const int SEEN = v2 ? 7 : 6, NEW = v2 ? 8 : 7, OUT = v2 ? 9 : 8, HB = v2 ? 10 : 9;   // "how" codes
@@ -277,9 +289,19 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
                 return bk;
             };
             // bm: -1 = MED / W prediction, else k * 17 + alpha (encoder; the decoder reads it)
-            auto newcol = [&](auto& io2, const uint8_t* p, int bm) {
+            // cz (near > 0, GSP4/GSP5): 1 = the colour snapped to the grid of multiples of
+            // Q = 2 near + 1 (the encoder's choice; a coded flag), 0 = exact. A snapped colour
+            // depends only on the original, so a repeated colour keeps one id.
+            const int cW = x > 0 ? crs[size_t(i - 1)] : 2, cN = y > 0 ? crs[size_t(i - W)] : 2;
+            auto newcol = [&](auto& io2, const uint8_t* p, int bm, int cz) {
                 const bool v3 = ver >= 3;
                 int P[3] = {pr0, pg, pb}, salt = 0, mb = MN;
+                int coarse = 0;
+                if (near > 0) {
+                    uint64_t cx[3] = {hv({70, act[1]}), hv({71, hW, hN}), hv({72, cW, cN})};
+                    coarse = cbit(M, io2, cx, 3, 1450, -1, 1451 + std::min(hW, 9), cz);
+                }
+                last_coarse = coarse;
                 if (npair > 0) {
                     uint64_t ctx[3] = {hv({60, npair}), hv({61, npair, hW, hN}), hv({62, act[1]})};
                     const int use = cbit(M, io2, ctx, 3, 1400, -1, 1401 + std::min(hW, 9), int(bm >= 0));
@@ -300,6 +322,19 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
                         mb = 1300;
                     }
                 }
+                if (coarse) {   // grid indices: (v + near) / Q, value = index * Q (clamped)
+                    const int64_t i0 = (P[0] + near) / Q, i1 = (P[1] + near) / Q, i2 = (P[2] + near) / Q;
+                    int64_t kg = IO::DEC ? 0 : (p[1] + near) / Q - i1;
+                    kg = code_signed(M, io2, 0, uint64_t(act[1] * 16 + std::min(hW, 15)), uint64_t(nc), kg, mb, salt + 500);
+                    const uint64_t ag = uint64_t(std::min<int64_t>(kg < 0 ? -kg : kg, 31));
+                    int64_t kr = IO::DEC ? 0 : (p[0] + near) / Q - i0 - kg;
+                    kr = code_signed(M, io2, 1, ag, uint64_t(act[0] * 2 + (kg < 0)), kr, mb, salt + 500);
+                    int64_t kb = IO::DEC ? 0 : (p[2] + near) / Q - i2 - kg;
+                    const uint64_t ar = uint64_t(std::min<int64_t>(kr < 0 ? -kr : kr, 31));
+                    kb = code_signed(M, io2, 2, ag, ar * 8 + uint64_t(act[2]), kb, mb, salt + 500);
+                    return std::array<uint8_t, 3>{uint8_t(clamp8((i0 + kg + kr) * Q)), uint8_t(clamp8((i1 + kg) * Q)),
+                                                  uint8_t(clamp8((i2 + kg + kb) * Q))};
+                }
                 int64_t dg = IO::DEC ? 0 : int64_t(p[1]) - P[1];
                 dg = code_signed(M, io2, 0, uint64_t(v3 ? act[1] * 16 + std::min(hW, 15) : hW), uint64_t(nc), dg, mb, salt);
                 const uint64_t ag = uint64_t(std::min<int64_t>(dg < 0 ? -dg : dg, 31));
@@ -311,17 +346,18 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
                 return std::array<uint8_t, 3>{uint8_t(P[0] + dr + dg), uint8_t(P[1] + dg), uint8_t(P[2] + db + dg)};
             };
             // encoder: MED or the best blend, whichever the model codes in fewer bits
-            auto pick_mode = [&](const uint8_t* p) {
+            auto pick_mode = [&](const uint8_t* p, int cz) {
                 const int bb = npair > 0 ? best_blend(p) : -1;
                 if (bb < 0) return -1;
                 CostIO c0, c1;
-                newcol(c0, p, -1);
-                newcol(c1, p, bb);
+                newcol(c0, p, -1, cz);
+                newcol(c1, p, bb, cz);
                 return c1.bits < c0.bits ? bb : -1;
             };
 
             // encoder: what to code
             int want = -1;           // neighbour k, or 6 seen / 7 new
+            int want_cz = 0;         // new colour: snapped (near > 0)
             int32_t target = -1;     // id for "seen"
             if (!IO::DEC) {
                 const uint32_t key = uint32_t(px[0]) << 16 | uint32_t(px[1]) << 8 | px[2];
@@ -391,11 +427,19 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
                         }
                     }
                     if (want == NEW) {
-                        CostIO ce;
-                        if (ns > 0) seen_bit(ce, 0);
-                        newcol(ce, px, pick_mode(px));
-                        const double j = lam * (pre + ce.bits);
-                        if (j < best) { best = j; bw = NEW; bt = -1; }
+                        // near > 0: exact, or snapped if the colour is rare in the picture
+                        // (a frequent colour is copied many times; its error would be too)
+                        const uint32_t key = uint32_t(px[0]) << 16 | uint32_t(px[1]) << 8 | px[2];
+                        const int ncz = near > 0 && (rare <= 0 || cnt[key] <= rare) ? 2 : 1;
+                        for (int cz = 0; cz < ncz; ++cz) {
+                            CostIO ce;
+                            if (ns > 0) seen_bit(ce, 0);
+                            const std::array<uint8_t, 3> c = newcol(ce, px, pick_mode(px, cz), cz);
+                            int64_t e = 0;
+                            for (int k = 0; k < 3; ++k) e += (int64_t(px[k]) - c[size_t(k)]) * (int64_t(px[k]) - c[size_t(k)]);
+                            const double j = double(e) + lam * (pre + ce.bits);
+                            if (j < best) { best = j; bw = NEW; bt = -1; want_cz = cz; }
+                        }
                     }
                     want = bw;
                     target = bt;
@@ -410,7 +454,8 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
                 cid = index(io, target);
                 how[size_t(i)] = uint8_t(SEEN);
             } else {
-                const std::array<uint8_t, 3> c = newcol(io, px, IO::DEC ? -1 : pick_mode(px));
+                const std::array<uint8_t, 3> c = newcol(io, px, IO::DEC ? -1 : pick_mode(px, want_cz), want_cz);
+                crs[size_t(i)] = uint8_t(last_coarse);
                 cid = int32_t(cols.size());
                 cols.push_back(c);
                 if (!IO::DEC) {

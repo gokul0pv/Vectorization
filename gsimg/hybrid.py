@@ -66,8 +66,9 @@ def _fill(img, skip):
     return out
 
 
-def encode(img, step=5.0, lam=None, mask=None, tile=TILE):
-    """Returns (bytes, the decoded picture). lam defaults to K_LAM * step^2."""
+def encode(img, step=5.0, lam=None, mask=None, tile=TILE, near=0):
+    """Returns (bytes, the decoded picture). lam defaults to K_LAM * step^2.
+    near > 0: the colour-index part may snap new colours (GSP4, pal.encode)."""
     img = np.ascontiguousarray(np.asarray(img, np.uint8))
     H, W, _ = img.shape
     mask = photo_mask(img, tile) if mask is None else mask
@@ -79,7 +80,7 @@ def encode(img, step=5.0, lam=None, mask=None, tile=TILE):
         gsr, r = resid.encode(_fill(img, skip), b"", step)
         rec[skip] = r[skip]
     if not mask.all():
-        gsp, r = pal.encode(img, lam, skip=skip if mask.any() else None)
+        gsp, r = pal.encode(img, lam, skip=skip if mask.any() else None, near=near)
         rec[~skip] = r[~skip]
     kind = 0 if not mask.any() else 1 if mask.all() else 2
     bits = np.packbits(mask.ravel()).tobytes() if kind == 2 else b""
@@ -88,11 +89,13 @@ def encode(img, step=5.0, lam=None, mask=None, tile=TILE):
 
 C_PICK = 0.12          # encode_auto: J = SSE (RGB, summed) + C_PICK * step^2 * bits
 PICK_REPS = (0.5, 0.7)  # masks tried by encode_auto, besides all-photo and none
+PICK_NEARS = (1, 2)     # then, on the best mask, GSP4 snapped new colours with these near
 
 
-def encode_auto(img, step=5.0, c=C_PICK, reps=PICK_REPS):
+def encode_auto(img, step=5.0, c=C_PICK, reps=PICK_REPS, nears=PICK_NEARS):
     """Tries the masks of PICK_REPS, all tiles to the transform coder and none,
-    and keeps the file with the least SSE + c * step^2 * bits."""
+    and keeps the file with the least SSE + c * step^2 * bits; then the same
+    mask with each near of nears (if it has colour-index tiles)."""
     img = np.ascontiguousarray(np.asarray(img, np.uint8))
     th, tw = -(-img.shape[0] // TILE), -(-img.shape[1] // TILE)
     masks = [photo_mask(img, rep=r) for r in reps] + [np.ones((th, tw), bool), np.zeros((th, tw), bool)]
@@ -105,7 +108,13 @@ def encode_auto(img, step=5.0, c=C_PICK, reps=PICK_REPS):
         buf, rec = encode(img, step, mask=m)
         j = ((rec.astype(np.float64) - img) ** 2).sum() + c * step * step * 8 * len(buf)
         if best is None or j < best[0]:
-            best = (j, buf, rec)
+            best = (j, buf, rec, m)
+    m = best[3]
+    for k in nears if not m.all() else ():
+        buf, rec = encode(img, step, mask=m, near=k)
+        j = ((rec.astype(np.float64) - img) ** 2).sum() + c * step * step * 8 * len(buf)
+        if j < best[0]:
+            best = (j, buf, rec, m)
     return best[1], best[2]
 
 
