@@ -3,6 +3,7 @@
 docs/smaller_than_avif.png   GSH1 vs AVIF on the 23 test pictures (results/auto_gsh1.json)
 docs/own_screenshots.png     GSH1 vs AVIF on 17 private screenshots (numbers only, results/shots_gsh1.json)
 docs/side_by_side_text.png   original | our file | AVIF file of the same size, with a zoom
+docs/side_by_side_*.png      the same for an app window, ClearType code, a chart and a photo (SIDES)
 usage: python make_readme_figs.py
 """
 import io
@@ -161,8 +162,31 @@ def side_by_side(src, step, crop, zoom, out, title):
     print(out.name, len(buf), ab, round(psnr(rec, img), 2), round(ap, 2))
 
 
+# (picture, step, crop x, y, w, h, zoom, output, title); all publishable (rendered here, or CC0)
+SIDES = [
+    ("testimgs/real/qt_dashboard.png", 24.0, (190, 425, 180, 60), 3, "side_by_side_app.png",
+     "App window with a photo inside: same file size"),
+    ("testimgs/real/ct_code.png", 10.0, (55, 75, 180, 90), 3, "side_by_side_cleartype.png",
+     "Code editor with ClearType text (coloured letter edges): same file size"),
+    ("testimgs/real/mpl_bars_scatter.png", 10.0, (40, 40, 180, 90), 3, "side_by_side_chart.png",
+     "Chart: same file size"),
+    ("open_images/skimage_chelsea.png", 10.0, (130, 80, 180, 90), 3, "side_by_side_photo.png",
+     "Photo (CC0): same file size"),
+]
+
+
+def more_sides():
+    for src, step, crop, zoom, out, title in SIDES:
+        side_by_side(ROOT / src, step, crop, zoom, DOCS / out, title)
+
+
 if __name__ == "__main__":
+    import sys
+    if sys.argv[1:] == ["sides"]:
+        more_sides()
+        sys.exit()
     test_pictures()
     own_screenshots()
     side_by_side(ROOT / "testimgs/real/web_article.png", 10.0, (20, 140, 180, 90), 3,
                  DOCS / "side_by_side_text.png", "Web page: same file size, ours keeps the text sharp")
+    more_sides()

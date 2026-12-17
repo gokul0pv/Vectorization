@@ -24,6 +24,26 @@ A web page (drawn by Chromium) stored by our encoder and by AVIF, both at about 
 
 At the same file size, ours is almost a perfect copy (55 dB), while AVIF blurs and smears the letters (26 dB).
 
+More pictures, made the same way: our file first, then the best AVIF that is no bigger. The top row shows the whole picture; the bottom row magnifies the red box. All of these pictures may be published (they were drawn on this PC, or the photo is CC0). Higher dB means a closer copy.
+
+**Code editor with ClearType text** (letters with coloured edges): ours 10.0 KB at 52.5 dB, AVIF 9.6 KB at 28.5 dB. AVIF washes out the colour edges and leaves smudges around the letters.
+
+![Code editor with ClearType text: ours 52.5 dB, AVIF 28.5 dB at the same size](docs/side_by_side_cleartype.png)
+
+**App window with a photo inside:** ours 14.5 KB at 38.4 dB, AVIF 14.0 KB at 34.7 dB. The window parts are stored as colours and the photo by the transform coder. AVIF leaves ringing around the text.
+
+![App window with a photo inside: ours 38.4 dB, AVIF 34.7 dB at the same size](docs/side_by_side_app.png)
+
+**Chart:** ours 12.3 KB at 57.8 dB, AVIF 12.1 KB at 44.7 dB. The legend text and the edges of the bars stay sharp.
+
+![Chart: ours 57.8 dB, AVIF 44.7 dB at the same size](docs/side_by_side_chart.png)
+
+**Photo:** ours 19.6 KB at 39.6 dB, AVIF 19.2 KB at 38.8 dB. On photos the two are close, and the difference is hard to see.
+
+![Photo: ours 39.6 dB, AVIF 38.8 dB at the same size](docs/side_by_side_photo.png)
+
+The screenshots from the work PC in the section below are private, so they appear there only as numbers.
+
 ### Every test picture is smaller than AVIF
 
 Each bar is one test picture. Grey is AVIF's file; the coloured bar is ours **at the same picture quality**. Shorter means a smaller file.
