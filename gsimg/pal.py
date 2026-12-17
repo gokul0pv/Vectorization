@@ -17,6 +17,10 @@ GSP4 / GSP5 (= GSP2 / GSP3 + uint8 near after the header): lossy files where a
 new colour may instead be snapped to the grid of multiples of 2 near + 1 per
 channel (one coded flag per new colour). The snapped colour depends only on
 the original, so a colour that repeats keeps one id.
+GSP6 / GSP7 (= GSP4 / GSP5 + a blend symbol, near byte always present): after
+the neighbours, a pixel may take A + alpha/16 (B - A), alpha 1..15, of a pair
+of the first 4 distinct candidate colours, with no residual (anti-aliased
+edges over fades).
 Needs the native coder (gsimg/ac_native.dll)."""
 import ctypes
 import struct
@@ -26,8 +30,10 @@ import numpy as np
 from . import ac
 
 MAGIC = None   # default: GSP3 lossless (lam 0), GSP2 lossy (GSP3 lossy is 2-4% bigger: open question)
-VERSION = {b"GSP1": 1, b"GSP2": 2, b"GSP3": 3, b"GSP4": 2, b"GSP5": 3}
+VERSION = {b"GSP1": 1, b"GSP2": 2, b"GSP3": 3, b"GSP4": 2, b"GSP5": 3, b"GSP6": 2 | 16, b"GSP7": 3 | 16}
 NEAR_MAGIC = {2: b"GSP4", 3: b"GSP5"}   # GSP2 / GSP3 + uint8 near after the header
+BSYM_MAGIC = {2: b"GSP6", 3: b"GSP7"}   # GSP4 / GSP5 + blend symbol
+HAS_NEAR = (b"GSP4", b"GSP5", b"GSP6", b"GSP7")
 HEAD = struct.Struct("<4sHHf")
 
 if ac.NATIVE:
@@ -38,22 +44,25 @@ if ac.NATIVE:
     ac._lib.pal_get.argtypes = [_v, _l, _l, _v, _v, ctypes.c_int, _v, ctypes.c_int]
 
 
-def encode(img, lam=0.0, magic=MAGIC, skip=None, cost=None, near=0, rare=0):
+def encode(img, lam=0.0, magic=MAGIC, skip=None, cost=None, near=0, rare=0, bsym=False):
     """img uint8 H x W x 3; skip: optional H x W bool, pixels left out (hybrid);
     cost: optional H x W float32 array, filled with the bits spent per pixel;
     near > 0: a new colour may be snapped to multiples of 2 near + 1 (GSP4 / GSP5),
-    if it has at most rare pixels in the picture (rare 0: any).
+    if it has at most rare pixels in the picture (rare 0: any);
+    bsym: blend symbol (GSP6 / GSP7).
     Returns (bytes, the decoded picture; skipped pixels as given)."""
     magic = magic or (b"GSP3" if lam == 0 else b"GSP2")
-    if near:
-        magic = NEAR_MAGIC[VERSION[magic]]
+    if bsym:
+        magic = BSYM_MAGIC[VERSION[magic] & 15]
+    elif near:
+        magic = NEAR_MAGIC[VERSION[magic] & 15]
     rgb = np.ascontiguousarray(np.asarray(img, np.uint8)).copy()
     H, W, _ = rgb.shape
     ids = np.zeros((H, W), np.int32)
     enc = ac.Encoder()
     ac._lib.pal_put(enc.h, H, W, rgb.ctypes.data, ids.ctypes.data, float(lam), VERSION[magic], _skip(skip, H, W),
                     None if cost is None else cost.ctypes.data, int(near), int(rare))
-    nb = bytes([near]) if near else b""
+    nb = bytes([near]) if magic in HAS_NEAR else b""
     return HEAD.pack(magic, H, W, float(lam)) + nb + enc.finish(), rgb
 
 
@@ -70,7 +79,7 @@ def decode(buf, skip=None):
     assert magic in VERSION, magic
     rgb = np.zeros((H, W, 3), np.uint8)
     ids = np.zeros((H, W), np.int32)
-    near = buf[HEAD.size] if magic in (b"GSP4", b"GSP5") else 0
-    dec = ac.Decoder(bytes(buf[HEAD.size + (magic in (b"GSP4", b"GSP5")):]))
+    near = buf[HEAD.size] if magic in HAS_NEAR else 0
+    dec = ac.Decoder(bytes(buf[HEAD.size + (magic in HAS_NEAR):]))
     ac._lib.pal_get(dec.h, H, W, rgb.ctypes.data, ids.ctypes.data, VERSION[magic], _skip(skip, H, W), near)
     return rgb

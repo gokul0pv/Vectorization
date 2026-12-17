@@ -31,10 +31,10 @@ static uint32_t crc32(const uint8_t* d, size_t n, uint32_t c = 0) {
 }
 
 // GSP header: "GSPn" uint16 H, W, float32 lam; GSP4 / GSP5 (= GSP2 / GSP3 with snapped
-// new colours) add uint8 near. Returns the header size.
+// new colours) and GSP6 / GSP7 (+ blend symbol) add uint8 near. Returns the header size.
 static size_t gsp_head(const uint8_t* b, int* ver, int* near) {
     const int v = b[3] - '0';
-    *ver = v == 4 ? 2 : v == 5 ? 3 : v;
+    *ver = v == 4 ? 2 : v == 5 ? 3 : v == 6 ? (2 | 16) : v == 7 ? (3 | 16) : v;   // | 16: blend symbol
     *near = v >= 4 ? b[12] : 0;
     return v >= 4 ? 13 : 12;
 }
@@ -110,7 +110,7 @@ int main(int argc, char** argv) {
         std::printf("GSR, %zu bytes -> %dx%d | decode %.1f ms\n", buf.size(), w, h, ms(t0, t1));
         return 0;
     }
-    if (buf.size() >= 12 && std::memcmp(buf.data(), "GSP", 3) == 0 && (buf[3] >= '1' && buf[3] <= '5')) {   // uint16 H, W, float32 lam, [GSP4/5: uint8 near], coded pixels
+    if (buf.size() >= 12 && std::memcmp(buf.data(), "GSP", 3) == 0 && (buf[3] >= '1' && buf[3] <= '7')) {   // uint16 H, W, float32 lam, [GSP4..7: uint8 near], coded pixels
         uint16_t h16, w16;
         std::memcpy(&h16, buf.data() + 4, 2);
         std::memcpy(&w16, buf.data() + 6, 2);

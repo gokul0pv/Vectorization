@@ -1,4 +1,4 @@
-"""GSP1 / GSP2 / GSP3 (and GSP4 / GSP5, snapped new colours) round trip: the Python decoder and the C++ viewer (gsq_cpp/gsq_view.exe)
+"""GSP1 / GSP2 / GSP3 (and GSP4 / GSP5, snapped new colours; GSP6 / GSP7, blend symbol) round trip: the Python decoder and the C++ viewer (gsq_cpp/gsq_view.exe)
 must both give exactly the encoder's picture, lossless (lam 0, also equal to
 the input) and lossy, on the screenshots, a render and odd sizes.
 usage: python test_gsp.py"""
@@ -16,10 +16,11 @@ cases = [(n, np.asarray(Image.open(ROOT / "testimgs" / f"{n}.png").convert("RGB"
 rib = np.asarray(Image.open(ROOT / "samples" / "ribbons" / "original.png").convert("RGB"))
 cases += [("ribbons", rib[:160, :200]), ("odd", cases[2][1][13:50, 101:154]), ("1px", cases[0][1][:1, :7])]
 for name, img in cases:
-    runs = [(m, l, 0, 0) for m in (b"GSP1", b"GSP2", b"GSP3") for l in (0.0, 5.0, 60.0)]
-    runs += [(m, l, k, r) for m in (b"GSP2", b"GSP3") for l, k, r in ((5.0, 1, 0), (60.0, 2, 0), (60.0, 5, 4))]  # GSP4 / GSP5
-    for magic, lam, near, rare in runs:
-        buf, rec = pal.encode(img, lam, magic, near=near, rare=rare)
+    runs = [(m, l, 0, 0, False) for m in (b"GSP1", b"GSP2", b"GSP3") for l in (0.0, 5.0, 60.0)]
+    runs += [(m, l, k, r, False) for m in (b"GSP2", b"GSP3") for l, k, r in ((5.0, 1, 0), (60.0, 2, 0), (60.0, 5, 4))]  # GSP4 / GSP5
+    runs += [(m, l, k, 0, True) for m in (b"GSP2", b"GSP3") for l, k in ((0.0, 0), (5.0, 0), (60.0, 2))]  # GSP6 / GSP7
+    for magic, lam, near, rare, bsym in runs:
+        buf, rec = pal.encode(img, lam, magic, near=near, rare=rare, bsym=bsym)
         magic = buf[:4]
         py = pal.decode(buf)
         assert np.array_equal(py, rec), (name, lam)

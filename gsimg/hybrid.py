@@ -66,9 +66,10 @@ def _fill(img, skip):
     return out
 
 
-def encode(img, step=5.0, lam=None, mask=None, tile=TILE, near=0):
+def encode(img, step=5.0, lam=None, mask=None, tile=TILE, near=0, bsym=False):
     """Returns (bytes, the decoded picture). lam defaults to K_LAM * step^2.
-    near > 0: the colour-index part may snap new colours (GSP4, pal.encode)."""
+    near > 0: the colour-index part may snap new colours (GSP4, pal.encode);
+    bsym: with the blend symbol (GSP6)."""
     img = np.ascontiguousarray(np.asarray(img, np.uint8))
     H, W, _ = img.shape
     mask = photo_mask(img, tile) if mask is None else mask
@@ -80,7 +81,7 @@ def encode(img, step=5.0, lam=None, mask=None, tile=TILE, near=0):
         gsr, r = resid.encode(_fill(img, skip), b"", step)
         rec[skip] = r[skip]
     if not mask.all():
-        gsp, r = pal.encode(img, lam, skip=skip if mask.any() else None, near=near)
+        gsp, r = pal.encode(img, lam, skip=skip if mask.any() else None, near=near, bsym=bsym)
         rec[~skip] = r[~skip]
     kind = 0 if not mask.any() else 1 if mask.all() else 2
     bits = np.packbits(mask.ravel()).tobytes() if kind == 2 else b""
@@ -90,9 +91,10 @@ def encode(img, step=5.0, lam=None, mask=None, tile=TILE, near=0):
 C_PICK = 0.12          # encode_auto: J = SSE (RGB, summed) + C_PICK * step^2 * bits
 PICK_REPS = (0.5, 0.7)  # masks tried by encode_auto, besides all-photo and none
 PICK_NEARS = (1, 2)     # then, on the best mask, GSP4 snapped new colours with these near
+PICK_BSYM = False       # then GSP6 (blend symbol) with the best near, kept if J is lower
 
 
-def encode_auto(img, step=5.0, c=C_PICK, reps=PICK_REPS, nears=PICK_NEARS):
+def encode_auto(img, step=5.0, c=C_PICK, reps=PICK_REPS, nears=PICK_NEARS, bsym=False):
     """Tries the masks of PICK_REPS, all tiles to the transform coder and none,
     and keeps the file with the least SSE + c * step^2 * bits; then the same
     mask with each near of nears (if it has colour-index tiles)."""
@@ -105,13 +107,18 @@ def encode_auto(img, step=5.0, c=C_PICK, reps=PICK_REPS, nears=PICK_NEARS):
         if key in seen:
             continue
         seen.add(key)
-        buf, rec = encode(img, step, mask=m)
+        buf, rec = encode(img, step, mask=m, bsym=bsym)
         j = ((rec.astype(np.float64) - img) ** 2).sum() + c * step * step * 8 * len(buf)
         if best is None or j < best[0]:
             best = (j, buf, rec, m)
-    m = best[3]
+    m, bk = best[3], 0
     for k in nears if not m.all() else ():
-        buf, rec = encode(img, step, mask=m, near=k)
+        buf, rec = encode(img, step, mask=m, near=k, bsym=bsym)
+        j = ((rec.astype(np.float64) - img) ** 2).sum() + c * step * step * 8 * len(buf)
+        if j < best[0]:
+            best, bk = (j, buf, rec, m), k
+    if PICK_BSYM and not bsym and not m.all():   # then the blend symbol (GSP6) with the best near
+        buf, rec = encode(img, step, mask=m, near=bk, bsym=True)
         j = ((rec.astype(np.float64) - img) ** 2).sum() + c * step * step * 8 * len(buf)
         if j < best[0]:
             best = (j, buf, rec, m)

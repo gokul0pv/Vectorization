@@ -660,3 +660,10 @@ The weak spot is screenshots with smooth shading (glossy logos −2.3% vs AVIF, 
 Glossy logos shot: **−2.6%**, so vs AVIF −2.3% → −4.8%. Toolbar shot: −0.25% (−11.9% → −12.1%). Encoding takes 1.1–1.6× as long. The gain is small because GSH1 runs GSP at a low λ (0.015·step²), where snapping is rarely worth it; most of the fade cost is in the edge pixels, which snapping does not touch. Kept on by default (`hybrid.PICK_NEARS = (1, 2)`; `()` turns it off).
 
 Still open: the edge pixels on fades (anti-aliased text and icons over a gradient), which are most of the bits on these shots.
+
+## Blend symbol for anti-aliased edges (17 December)
+
+- **Where the bits go** (`exp_edges.py`, three weak screenshots, numbers only): edge pixels coded as a seen-colour index take 27–50% of the GSP bits (5.5–10 bits each); new edge colours 9–57% (25–29 bits each). On two of the three shots over half of these colours are within L1 3 of a blend of two neighbour colours.
+- **GSP6 / GSP7** (= GSP4 / GSP5 + blend symbol, `pal.hpp` ver | 16): after the neighbour candidates, one flag; if set, a pair of the first 4 distinct candidate colours (unary) and alpha 1..15 (4 bits, contexts include the alphas of W and N), and the pixel takes A + alpha/16 (B − A) with no residual. The encoder chooses it by SSE + λ·bits (lossy) or when exact and cheaper (lossless). Older formats are byte-identical; `test_gsp.py` covers GSP6/GSP7, Python and C++ exact.
+- **Inside GSH1** (`exp_bsym_gsh.py`): on for every file swings both ways (a different tile mask gets picked). As one more candidate on the chosen mask (`hybrid.PICK_BSYM`, kept when J is lower): synthetic −1.5% (4/4), Qt/matplotlib −0.4% (6/8), Chromium −0.04%, ClearType −0.08%, own screenshots −6.3% (3/3; 102024 −15.9%, glossy logos −2.2%). kodim23 shows +29.3% in both runs, the same number, although the per-step pick cannot raise J: probably an envelope / BD-rate artefact, not checked yet.
+- **Default stays off** (`PICK_BSYM = False`) until kodim23 is explained. Results: `results/bsym_gsh.json` (always on), `results/bsym_pick.json` (per-file pick).

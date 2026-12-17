@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstdint>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 #include "mix.hpp"
@@ -119,6 +120,14 @@ template <class IO>
 int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double lam, int ver = 1,
              const uint8_t* skip = nullptr, float* pcost = nullptr, int near = 0, int rare = 0) {
     Track<IO> io{io_in};   // pcost (optional, H x W): bits spent on each pixel
+    // ver | 16 (GSP6/GSP7 = GSP2/GSP3 + near byte + blend symbol): after the neighbours,
+    // a pixel may take A + alpha/16 (B - A), alpha 1..15, of a pair of the first 4
+    // distinct candidate colours, with no residual (anti-aliased edges over fades)
+    const bool bsym = (ver & 16) != 0;
+    ver &= 15;
+    constexpr int BL = 99;   // encoder "want": the blend symbol
+    std::vector<uint8_t> bal(bsym ? size_t(H * W) : 0, 0);   // alpha of blend-coded pixels, else 0
+    std::unordered_map<uint32_t, int32_t> dmap;              // decoder: packed rgb -> first id (bsym)
     // near > 0 (GSP4/GSP5): a new colour may be snapped to multiples of Q (per-colour flag);
     // rare (encoder): only colours with at most this many pixels in the picture (0: any)
     const int64_t Q = 2 * int64_t(near) + 1;
@@ -354,6 +363,51 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
                 newcol(c1, p, bb, cz);
                 return c1.bits < c0.bits ? bb : -1;
             };
+            // blend symbol (bsym): bm = k * 16 + alpha, k the pair of the first 4 distinct candidates
+            const int b4 = bsym ? std::min(nc, 4) : 0, nbp = b4 * (b4 - 1) / 2;
+            const int blW = bsym && x > 0 ? bal[size_t(i - 1)] : 0, blN = bsym && y > 0 ? bal[size_t(i - W)] : 0;
+            auto bcol = [&](int k, int al) {
+                int a = -1, b = -1;
+                for (int u = 0, t = 0; u < b4; ++u)
+                    for (int v = u + 1; v < b4; ++v, ++t)
+                        if (t == k) { a = cand[u]; b = cand[v]; }
+                std::array<uint8_t, 3> q;
+                for (int c = 0; c < 3; ++c)
+                    q[size_t(c)] = uint8_t((cols[size_t(a)][size_t(c)] * (16 - al) + cols[size_t(b)][size_t(c)] * al + 8) >> 4);
+                return q;
+            };
+            auto blend_bit = [&](auto& io2, int y1) {
+                uint64_t ctx[4] = {hv({80, nbp, p6}), hv({81, hW, hN, int(blW > 0), int(blN > 0)}), hv({82, nc, ml}), hv({83, w, n})};
+                return cbit(M, io2, ctx, 4, 1470 + nbp, -1, 1480 + int(blW > 0) * 2 + int(blN > 0), y1);
+            };
+            auto blend_sym = [&](auto& io2, int bm) {   // pair (unary), alpha - 1 (4 bits MSB first)
+                int k = 0;
+                for (; k < nbp - 1; ++k) {
+                    uint64_t c2[3] = {hv({84, k, nbp}), hv({85, k, nbp, hW}), hv({86, k, int(blW > 0), int(blN > 0)})};
+                    if (cbit(M, io2, c2, 3, 1490 + k, -1, -1, int(bm / 16 == k))) break;
+                }
+                int a = 0;
+                for (int b = 3; b >= 0; --b) {
+                    const int node = (1 << (3 - b)) | (a >> (b + 1));
+                    uint64_t c3[4] = {hv({87, node}), hv({88, node, k, nbp}), hv({89, node, blW}), hv({90, node, blN})};
+                    a |= cbit(M, io2, c3, 4, 1500 + (3 - b), -1, 1510 + (3 - b), int((((bm % 16) - 1) >> b) & 1)) << b;
+                }
+                return k * 16 + std::min(a + 1, 15);
+            };
+            // encoder: the pair and alpha with the least squared error (be), or -1
+            auto best_bsym = [&](const uint8_t* p, int64_t& be) {
+                int bm = -1;
+                be = INT64_MAX;
+                for (int k = 0; k < nbp; ++k)
+                    for (int al = 1; al <= 15; ++al) {
+                        const std::array<uint8_t, 3> q = bcol(k, al);
+                        int64_t e = 0;
+                        for (int c = 0; c < 3; ++c) { const int64_t d = int64_t(p[c]) - q[size_t(c)]; e += d * d; }
+                        if (e < be) { be = e; bm = k * 16 + al; }
+                    }
+                return bm;
+            };
+            int want_bm = -1;
 
             // encoder: what to code
             int want = -1;           // neighbour k, or 6 seen / 7 new
@@ -368,6 +422,24 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
                     want = exact >= 0 ? SEEN : NEW;
                     target = exact;
                 }
+                if (lam == 0 && nbp > 0 && want >= SEEN) {   // lossless: an exact blend, if it codes cheaper
+                    int64_t be;
+                    const int bm = best_bsym(px, be);
+                    if (be == 0) {
+                        CostIO cb, co;
+                        blend_bit(cb, 1);
+                        blend_sym(cb, bm);
+                        blend_bit(co, 0);
+                        if (want == SEEN) {
+                            seen_bit(co, 1);
+                            index(co, target);
+                        } else {
+                            if (ns > 0) seen_bit(co, 0);
+                            newcol(co, px, pick_mode(px, 0), 0);
+                        }
+                        if (cb.bits < co.bits) { want = BL; want_bm = bm; }
+                    }
+                }
                 if (lam > 0) {   // rate-distortion choice among the options
                     double best = 1e300;
                     int bw = want;
@@ -381,6 +453,17 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
                         const double j = double(err(px, cand[k])) + lam * (pre + gsmix::cost_tab()[size_t(P.p1)]);
                         if (j < best) { best = j; bw = k; bt = -1; }
                         pre += gsmix::cost_tab()[size_t(4096 - P.p1)];
+                    }
+                    if (nbp > 0) {   // blend symbol; seen and new then pay its "no"
+                        int64_t be;
+                        const int bm = best_bsym(px, be);
+                        CostIO cb, cn;
+                        blend_bit(cb, 1);
+                        blend_sym(cb, bm);
+                        const double j = double(be) + lam * (pre + cb.bits);
+                        if (j < best) { best = j; bw = BL; bt = -1; want_bm = bm; }
+                        blend_bit(cn, 0);
+                        pre += cn.bits;
                     }
                     if (ns > 0) {   // nearest seen colour that is not a neighbour's
                         int32_t s = -1;
@@ -450,6 +533,27 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
             if (got >= 0) {
                 cid = cand[got];
                 how[size_t(i)] = uint8_t(got);
+            } else if (nbp > 0 && blend_bit(io, int(want == BL))) {
+                const int bm = blend_sym(io, want_bm);
+                const std::array<uint8_t, 3> c = bcol(bm / 16, bm % 16);
+                const uint32_t key = uint32_t(c[0]) << 16 | uint32_t(c[1]) << 8 | c[2];
+                if (IO::DEC) {
+                    const auto it = dmap.find(key);
+                    cid = it == dmap.end() ? -1 : it->second;
+                } else {
+                    cid = lookup[key] - 1;
+                }
+                if (cid < 0) {
+                    cid = int32_t(cols.size());
+                    cols.push_back(c);
+                    if (IO::DEC) dmap.emplace(key, cid);
+                    else {
+                        lookup[key] = cid + 1;
+                        if (!grid.empty()) grid[gcell(c[0], c[1], c[2])].push_back(cid);
+                    }
+                }
+                how[size_t(i)] = uint8_t(NEW);
+                bal[size_t(i)] = uint8_t(bm % 16);
             } else if (ns > 0 && seen_bit(io, int(want == SEEN))) {
                 cid = index(io, target);
                 how[size_t(i)] = uint8_t(SEEN);
@@ -462,6 +566,8 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
                     const uint32_t key = uint32_t(c[0]) << 16 | uint32_t(c[1]) << 8 | c[2];
                     if (!lookup[key]) lookup[key] = cid + 1;
                     if (!grid.empty()) grid[gcell(c[0], c[1], c[2])].push_back(cid);
+                } else if (bsym) {
+                    dmap.emplace(uint32_t(c[0]) << 16 | uint32_t(c[1]) << 8 | c[2], cid);
                 }
                 how[size_t(i)] = uint8_t(NEW);
             }
