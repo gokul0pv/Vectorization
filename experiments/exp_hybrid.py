@@ -43,6 +43,22 @@ def bd_rate(a, b):
     return 100 * (math.exp((rb - ra).mean()) - 1)
 
 
+LOSSLESS_DB = 150   # psnr() floors MSE at 1e-12, so an exact file scores 168.1 dB
+
+
+def bd_rate_lossy(a, b):
+    """bd_rate over the lossy points only. When both curves end in a lossless
+    point, plain bd_rate interpolates across the 48 -> 168 dB gap, which then
+    holds most of its grid: kodim23 read +29% with every lossy file identical."""
+    return bd_rate(*[[p for p in c if p[1] < LOSSLESS_DB] for c in (a, b)])
+
+
+def lossless_change(a, b):
+    """Size change (%) of the lossless point, or None if either curve has none."""
+    la, lb = ([x for x, q in c if q >= LOSSLESS_DB] for c in (a, b))
+    return 100 * (lb[0] / la[0] - 1) if la and lb else None
+
+
 def main():
     rows = []
     for name, path in CASES:

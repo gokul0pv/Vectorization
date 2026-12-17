@@ -41,11 +41,12 @@ from gsimg import hybrid
 dash = np.asarray(Image.open(ROOT / "testimgs" / "real" / "qt_dashboard.png").convert("RGB"))
 kod = np.asarray(Image.open(ROOT / "open_images" / "commons_07.jpg").convert("RGB"))
 for name, img in (("dashboard", dash), ("dash odd", dash[37:290, 301:700]), ("ui", cases[2][1]), ("photo", kod[100:196, 100:230])):
-    for step, forced, near in ((2.4, None, 0), (12.0, None, 0), (6.0, True, 0), (12.0, None, 2)):   # near 2: GSP4 inside
+    for step, forced, near, bsym in ((2.4, None, 0, False), (12.0, None, 0, False), (6.0, True, 0, False),
+                                     (12.0, None, 2, False), (5.0, None, 1, True)):   # near 2: GSP4 inside; bsym: GSP6
         if forced and name != "photo":
             continue
         mask = None if forced is None else np.ones((-(-img.shape[0] // 16), -(-img.shape[1] // 16)), bool)
-        buf, rec = hybrid.encode(img, step, mask=mask, near=near)
+        buf, rec = hybrid.encode(img, step, mask=mask, near=near, bsym=bsym)
         py = hybrid.decode(buf)
         assert np.array_equal(py, rec), (name, step)
         with tempfile.TemporaryDirectory() as t:
@@ -54,5 +55,5 @@ for name, img in (("dashboard", dash), ("dash odd", dash[37:290, 301:700]), ("ui
             subprocess.run([str(resid.VIEWER), str(src), str(dst)], check=True, capture_output=True)
             cpp = np.asarray(Image.open(dst).convert("RGB"))
         assert np.array_equal(cpp, py), (name, step)
-        print(f"GSH1 {name:9} {img.shape[1]}x{img.shape[0]} step {step:4} near {near} mask kind {buf[9]}: {len(buf):7d} B, Python and C++ exact")
+        print(f"GSH1 {name:9} {img.shape[1]}x{img.shape[0]} step {step:4} near {near} bsym {bsym:d} mask kind {buf[9]}: {len(buf):7d} B, Python and C++ exact")
 print("GSH1 ok")

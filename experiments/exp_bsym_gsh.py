@@ -16,7 +16,7 @@ from PIL import Image
 import _root  # noqa: F401  (repo root, tools/, experiments/ on sys.path)
 from bench import ROOT
 from exp_auto import PICS, STEPS, psnr
-from exp_hybrid import bd_rate, envelope
+from exp_hybrid import bd_rate_lossy, envelope, lossless_change
 from exp_shots import SHOTS
 from gsimg import hybrid
 
@@ -60,14 +60,15 @@ def main():
         used = sum(m in (b"GSP6", b"GSP7") for *_, m in got[(n, True)])   # steps that kept GSP6
         t0 = sum(x[3] for x in got[(n, False)])
         t1 = sum(x[3] for x in got[(n, True)])
-        r = bd_rate(b0, b1)
+        r = bd_rate_lossy(b0, b1)   # lossy points only; lossless size apart
+        ll = lossless_change(b0, b1)
         va = old.get(n, {}).get("vs_avif_new")
         new_va = None if va is None or r is None else 100 * ((1 + va / 100) * (1 + r / 100) - 1)
-        res[n] = dict(kind=kind, bsym_vs_none=r, steps_with_gsp=used, time=[t0, t1], vs_avif_old=va, vs_avif_new=new_va,
+        res[n] = dict(kind=kind, bsym_vs_none=r, lossless=ll, steps_with_gsp=used, time=[t0, t1], vs_avif_old=va, vs_avif_new=new_va,
                       none=b0, bsym=b1)
         f = lambda v: "   n/a " if v is None else f"{v:+6.2f}%"
         print(f"{kind:5s} {n:17s} bsym vs none {f(r)} ({used}/{len(STEPS)} steps keep GSP6) | vs AVIF {f(va)} -> {f(new_va)} | "
-              f"time x{t1 / t0:.2f}", flush=True)
+              f"lossless {f(ll)} | time x{t1 / t0:.2f}", flush=True)
     for kind in dict.fromkeys(k for k, _, _ in pics):
         v = [r["bsym_vs_none"] for r in res.values() if r["kind"] == kind and r["bsym_vs_none"] is not None]
         print(f"{kind}: mean {np.mean(v):+.2f}% (better on {sum(x < 0 for x in v)}/{len(v)})")

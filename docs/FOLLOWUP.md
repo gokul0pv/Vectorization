@@ -667,5 +667,19 @@ Still open: the edge pixels on fades (anti-aliased text and icons over a gradien
 
 - **Where the bits go** (`exp_edges.py`, three weak screenshots, numbers only): edge pixels coded as a seen-colour index take 27–50% of the GSP bits (5.5–10 bits each); new edge colours 9–57% (25–29 bits each). On two of the three shots over half of these colours are within L1 3 of a blend of two neighbour colours.
 - **GSP6 / GSP7** (= GSP4 / GSP5 + blend symbol, `pal.hpp` ver | 16): after the neighbour candidates, one flag; if set, a pair of the first 4 distinct candidate colours (unary) and alpha 1..15 (4 bits, contexts include the alphas of W and N), and the pixel takes A + alpha/16 (B − A) with no residual. The encoder chooses it by SSE + λ·bits (lossy) or when exact and cheaper (lossless). Older formats are byte-identical; `test_gsp.py` covers GSP6/GSP7, Python and C++ exact.
-- **Inside GSH1** (`exp_bsym_gsh.py`): on for every file swings both ways (a different tile mask gets picked). As one more candidate on the chosen mask (`hybrid.PICK_BSYM`, kept when J is lower): synthetic −1.5% (4/4), Qt/matplotlib −0.4% (6/8), Chromium −0.04%, ClearType −0.08%, own screenshots −6.3% (3/3; 102024 −15.9%, glossy logos −2.2%). kodim23 shows +29.3% in both runs, the same number, although the per-step pick cannot raise J: probably an envelope / BD-rate artefact, not checked yet.
-- **Default stays off** (`PICK_BSYM = False`) until kodim23 is explained. Results: `results/bsym_gsh.json` (always on), `results/bsym_pick.json` (per-file pick).
+- **Inside GSH1** (`exp_bsym_gsh.py`): on for every file swings both ways (a different tile mask gets picked). Tried as one more candidate on the chosen mask instead (`hybrid.PICK_BSYM`).
+- **The kodim23 +29% was a measurement artefact.** All its lossy files were byte-identical with and without the blend symbol; only the top changed (a new 105.8 dB point, lossless 1.1% smaller). `psnr()` floors the MSE at 1e-12, so a lossless file scores 168.1 dB, and when both curves end there, BD-rate interpolates across the 48 → 168 dB gap, which then holds most of its 50-point grid. The same artefact made 102024 read −15.9% (lossy −0.3%) and nasa_19 −10.5% (lossy 0%). Fix: `exp_hybrid.bd_rate_lossy` (points under 150 dB only) and `lossless_change` (size of the lossless file apart), used by `exp_near_gsh.py` and `exp_bsym_gsh.py`; `tools/rescore_lossless.py` rescored the saved JSONs from their curves. Comparisons against AVIF are not affected (AVIF never reaches lossless, so its top bounds the range).
+- **A real outlier behind it: mpl_heatmap +6.3%** (lossy only). At steps 3.5–10 the blend-symbol file had a lower J (−8 to −17%) but 11–43% more bytes, and every such point sat under the curve of the other steps: the pick weight `C_PICK·step²` and the bytes/PSNR curve disagree there. **Kept GSP6 only if J is lower and the file is not bigger** (`hybrid.BSYM_NO_GROW`).
+
+| Set (lossy BD-rate, vs same encoder without GSP6) | J only | J and not bigger | lossless file |
+|---|---|---|---|
+| synthetic | −1.78% (3/4) | **−1.72%** (4/4) | −1.3% |
+| Qt / matplotlib | +0.12% (heatmap +6.3%) | **−0.66%** (6/8; heatmap 0.00%) | −0.7% |
+| Chromium | −0.10% | −0.08% | 0% |
+| ClearType | −0.12% | −0.05% | −0.03% |
+| Kodak / open photos | +0.20% / +0.15% | +0.20% / +0.15% | −0.6% / −0.5% |
+| own screenshots (3) | −1.16% | **−0.97%** (074158 −2.3%) | −1.5% |
+
+The photo "+" is the 91–98 dB near-lossless point only (it gets smaller by 0.05–0.5% at 1 dB less; BD-rate interpolates it from 47 dB); every lossy photo file is identical. qt_dashboard +0.17% is the same: every lossy file is the same or smaller at equal PSNR. Encoding 1.03–1.17× as long. Python and C++ exact inside GSH1 (`test_gsp.py`, step 5, near 1).
+- **On by default** (`PICK_BSYM = True`, `BSYM_NO_GROW = True`). Results: `results/bsym_gsh.json` (always on), `results/bsym_pick.json` (J only), `results/bsym_pick2.json` (kept).
+- **Near byte, rescored the same way** (16 December table): synthetic −0.22%, Qt / matplotlib −1.32% (8/8), Chromium −0.98%, ClearType −1.73%, photos −0.04% / −0.18%, own screenshots −0.77%. Same signs, larger than first recorded; lossless files unchanged.

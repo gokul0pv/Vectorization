@@ -91,7 +91,8 @@ def encode(img, step=5.0, lam=None, mask=None, tile=TILE, near=0, bsym=False):
 C_PICK = 0.12          # encode_auto: J = SSE (RGB, summed) + C_PICK * step^2 * bits
 PICK_REPS = (0.5, 0.7)  # masks tried by encode_auto, besides all-photo and none
 PICK_NEARS = (1, 2)     # then, on the best mask, GSP4 snapped new colours with these near
-PICK_BSYM = False       # then GSP6 (blend symbol) with the best near, kept if J is lower
+PICK_BSYM = True        # then GSP6 (blend symbol) with the best near, kept if J is lower
+BSYM_NO_GROW = True     # ... and the file is not bigger (a lower J at more bytes left the curve: mpl_heatmap +6%)
 
 
 def encode_auto(img, step=5.0, c=C_PICK, reps=PICK_REPS, nears=PICK_NEARS, bsym=False):
@@ -120,7 +121,7 @@ def encode_auto(img, step=5.0, c=C_PICK, reps=PICK_REPS, nears=PICK_NEARS, bsym=
     if PICK_BSYM and not bsym and not m.all():   # then the blend symbol (GSP6) with the best near
         buf, rec = encode(img, step, mask=m, near=bk, bsym=True)
         j = ((rec.astype(np.float64) - img) ** 2).sum() + c * step * step * 8 * len(buf)
-        if j < best[0]:
+        if j < best[0] and (not BSYM_NO_GROW or len(buf) <= len(best[1])):
             best = (j, buf, rec, m)
     return best[1], best[2]
 
