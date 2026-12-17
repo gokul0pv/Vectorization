@@ -4,7 +4,7 @@ File:  b"GSRC" (or b"GSRB" ... b"GSR2") | uint16 H, W | float32 step, chroma | 5
        uint32 base length | base (.gsq, any GSQ version) | arithmetic-coded residual
 The base may be empty (length 0): then the residual is coded on mid-grey.
 
-Residual: picture - base (8-bit, the base as drawn by gsq_cpp's renderer) ->
+Residual: picture - base (8-bit, the base as drawn by native/cpp's renderer) ->
 YCoCg -> 8x8 orthonormal DCT -> uniform quantisation (step for Y,
 step * chroma for Co/Cg, dead zone DEADZONE) -> gsimg/ac_native.cpp rc_put2:
 adaptive models by frequency band, base activity (integer: the sum of
@@ -23,13 +23,13 @@ chosen per 32x32 area; GSR6 is the one with DC prediction. GSR7 / GSR8
 place of the base's: whether the mean AC magnitude of the decoded left/upper
 neighbours (for chroma, averaged with the same cells' luma) is under 3. GSR9 /
 GSRA (AMODE 3, the default) are GSR7 / GSR8 with the mixing coder of
-gsq_cpp/mix.hpp: binarised levels and signs, each decision a logistic mix of
+native/cpp/mix.hpp: binarised levels and signs, each decision a logistic mix of
 adaptive counters under 8 contexts, incl. the same coefficient in the luma
 (and Co) leaf. GSRB / GSRC (SMALL, the default) are GSR9 / GSRA
 with 4x4 leaves as well (cells of 4 pixels; tree.SIZES4). A light
 deblocking filter (DEBLOCK) smooths the residual across block edges (on the
 4-pixel grid for GSRB / GSRC). The residual is rebuilt in the same order as
-gsq_cpp/gsr.hpp, so the C++ decoder gives exactly the same picture.
+native/cpp/gsr.hpp, so the C++ decoder gives exactly the same picture.
 Any size: the picture and the base are padded to whole 8x8 blocks by
 repeating their edge pixels, and the decoder crops back to H x W.
 Needs the native coder (gsimg/ac_native.dll) and the C++ viewer for the base.
@@ -57,7 +57,7 @@ HEAD = struct.Struct("<4sHHff5II")
 DEADZONE = 0.08
 ONE_T = (0.58, 0.58)   # threshold (luma, chroma) for coding a coefficient as +-1, in steps
 ONE_BAND = 0.0         # added per frequency band (0..3)
-VIEWER = Path(__file__).resolve().parent.parent / "gsq_cpp" / "gsq_view.exe"
+VIEWER = Path(__file__).resolve().parent.parent / "native" / "cpp" / "gsq_view.exe"
 
 _n = 8
 _k = np.arange(_n)

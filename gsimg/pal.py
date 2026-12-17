@@ -1,4 +1,4 @@
-"""GSP1 / GSP2 / GSP3: colour-index coder for screenshots and flat art (gsq_cpp/pal.hpp).
+"""GSP1 / GSP2 / GSP3: colour-index coder for screenshots and flat art (native/cpp/pal.hpp).
 
 File:  b"GSP3" (or b"GSP2", b"GSP1") | uint16 H, W | float32 lam | arithmetic-coded pixels
 Each pixel repeats a neighbour's colour (W, N, NE, NW, WW, NN), or takes a

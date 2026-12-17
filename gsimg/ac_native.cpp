@@ -8,8 +8,8 @@
 #include <array>
 #include <vector>
 
-#include "../gsq_cpp/mix.hpp"   // GSR9 / GSRA coefficient coder (shared with the C++ decoder)
-#include "../gsq_cpp/pal.hpp"   // GSP1 colour-index coder (shared with the C++ decoder)
+#include "../native/cpp/mix.hpp"   // GSR9 / GSRA coefficient coder (shared with the C++ decoder)
+#include "../native/cpp/pal.hpp"   // GSP1 colour-index coder (shared with the C++ decoder)
 
 namespace {
 constexpr uint64_t FULL = 1ull << 32, HALF = 1ull << 31, QUARTER = 1ull << 30, MASK = FULL - 1;
@@ -617,7 +617,7 @@ __declspec(dllexport) void rc5_put_rdo_x(void* e, int dcpred, const double* x, i
 }
 }
 
-// ---- GSR9 / GSRA: binarised levels with logistic mixing (gsq_cpp/mix.hpp) ----
+// ---- GSR9 / GSRA: binarised levels with logistic mixing (native/cpp/mix.hpp) ----
 // One call per channel; q is in/out (coding order). qy / qco: the luma / Co
 // levels already coded (nullptr for luma / for Co). mag (out) / lmag as rc5_*.
 namespace {
@@ -727,7 +727,7 @@ __declspec(dllexport) void rcB_put_rdo(void* e, int dcpred, int ch, const double
 }
 }
 
-// ---- GSP1: colour-index coder (gsq_cpp/pal.hpp) ----
+// ---- GSP1: colour-index coder (native/cpp/pal.hpp) ----
 extern "C" {
 // rgb: H x W x 3 picture in, the decoded picture out. Returns the number of colours.
 __declspec(dllexport) int64_t pal_put(void* e, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double lam, int ver,

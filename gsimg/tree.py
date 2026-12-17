@@ -8,7 +8,7 @@ channels' coefficients (rc5_put). GSRB / GSRC are GSR9 / GSRA with
 32, 16 and 8 node; contexts for size 4 of their own). GSR6 adds DC prediction (MED across
 sizes, in 32x32 units). GSR7 / GSR8 are GSR5 / GSR6 with causal activity
 (amode 2, rc5_put_x). GSR9 / GSRA are GSR7 / GSR8 with the mixing coder
-(amode 3, gsq_cpp/mix.hpp, rc9_*): binarised levels, logistic mixing of 8
+(amode 3, native/cpp/mix.hpp, rc9_*): binarised levels, logistic mixing of 8
 contexts incl. the luma / Co coefficient, context-coded signs. The encoder picks the partition by an estimated
 rate-distortion cost summed over Y, Co and Cg (ideal adaptive code lengths
 per size, as in exp_blocksize.py); the decoder only follows it. Deblocking
@@ -68,7 +68,7 @@ def blocks(x, n):
 
 
 def _idct(c, n):
-    """D^T C D summed in the order of gsq_cpp/gsr.hpp place() (k ascending, no
+    """D^T C D summed in the order of native/cpp/gsr.hpp place() (k ascending, no
     fused multiply-add), so the C++ decoder gives the very same doubles."""
     D, _, izz, _ = T[n]
     C = c[:, izz].reshape(-1, n, n)

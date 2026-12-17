@@ -16,7 +16,7 @@ import torch.nn.functional as F
 
 import os
 
-# Fast GPU kernels, best first: CUDA C++ DLL (gsq_cuda/build.bat), Triton
+# Fast GPU kernels, best first: CUDA C++ DLL (native/cuda/build.bat), Triton
 # (triton-windows package), else plain PyTorch.
 # GSQ_KERNEL=cuda|triton|torch forces one (for testing).
 KERNELS = {}

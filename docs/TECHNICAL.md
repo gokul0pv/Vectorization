@@ -52,18 +52,18 @@ With flag bit 3 (boxes), bit 4 adds a linear gradient to some boxes. After the s
 
 ### Learned initialiser
 
-`model.fit(target, N, iters, learned_init=True)` starts from `gsimg/init_net.py`'s proposal (weights in `models/init_net.npz`, trained by `train_init.py`). `bench.py --fast` fits 500 steps from it: about 3× faster than a 1,500-step Sobel fit at the same quality. Results are in `docs/FOLLOWUP.md`.
+`model.fit(target, N, iters, learned_init=True)` starts from `gsimg/init_net.py`'s proposal (weights in `models/init_net.npz`, trained by `tools/train_init.py`). `bench.py --fast` fits 500 steps from it: about 3× faster than a 1,500-step Sobel fit at the same quality. Results are in `docs/FOLLOWUP.md`.
 
 ### GSR2: blobs + residual (`gsimg/resid.py`)
 
-`resid.encode(img, gsq, step)` writes `GSR2 | H, W | step, chroma | 5 activity edges | base length | base .gsq | residual`. The residual is coded by `rc_put`/`rc_get` in `gsimg/ac_native.cpp` (8×8 DCT coefficients in zigzag order, adaptive models by band × base activity × nonzeros so far × left/upper neighbour). The base is drawn with `gsq_cpp/gsq_view.exe`, so encoder and decoder see the same pixels; base activity is an integer (sum of |dx|+|dy| of r+2g+b per block) and a light deblocking filter smooths the residual. Any picture size works (padded to 8×8 blocks). `gsq_view.exe IN.gsr3 OUT.png` decodes GSR3 and GSR2 in C++ (`gsq_cpp/gsr.hpp`); the Rust viewer does not read GSR2, because its base differs from the C++ one on a few pixels. Results are in `docs/FOLLOWUP.md`.
+`resid.encode(img, gsq, step)` writes `GSR2 | H, W | step, chroma | 5 activity edges | base length | base .gsq | residual`. The residual is coded by `rc_put`/`rc_get` in `gsimg/ac_native.cpp` (8×8 DCT coefficients in zigzag order, adaptive models by band × base activity × nonzeros so far × left/upper neighbour). The base is drawn with `native/cpp/gsq_view.exe`, so encoder and decoder see the same pixels; base activity is an integer (sum of |dx|+|dy| of r+2g+b per block) and a light deblocking filter smooths the residual. Any picture size works (padded to 8×8 blocks). `gsq_view.exe IN.gsr3 OUT.png` decodes GSR3 and GSR2 in C++ (`native/cpp/gsr.hpp`); the Rust viewer does not read GSR2, because its base differs from the C++ one on a few pixels. Results are in `docs/FOLLOWUP.md`.
 
 ## Run
 
 ```
-<gsq-env>/Scripts/python.exe bench.py IMG [IMG...] --n 4000,8000 --lam 0.2,0.8 --tag NAME
-<gsq-env>/Scripts/python.exe bench.py screenshot.png --n 1000,2000 --lam 0.02,0.05 --symbols --tag NAME
-<gsq-env>/Scripts/python.exe bench.py IMG --beta ...          # Beta blobs
+<gsq-env>/Scripts/python.exe tools/bench.py IMG [IMG...] --n 4000,8000 --lam 0.2,0.8 --tag NAME
+<gsq-env>/Scripts/python.exe tools/bench.py screenshot.png --n 1000,2000 --lam 0.02,0.05 --symbols --tag NAME
+<gsq-env>/Scripts/python.exe tools/bench.py IMG --beta ...          # Beta blobs
 ```
 
 `<gsq-env>` is a Python 3.12 venv with torch 2.11 (CUDA 12.8), triton-windows 3.7.1 and pillow-jxl-plugin 1.3.8.
@@ -82,15 +82,15 @@ Fits are cached in `out/cache`. `get_kodak.sh` downloads the Kodak set (`kodak/`
 
 ## Decoders
 
-- **Rust (`gsq_rs/`):** `gsq_view.exe IN.gsq OUT.png [--scale 4] [--csv blobs.csv]`. Build: `cargo build --release --offline` with `%USERPROFILE%\.cargo\bin` and the MinGW `bin` on PATH.
-- **C++ (`gsq_cpp/`):** `gsq.hpp` is a single-header library (C++17, no dependencies), used as `gsq::Blobs b = gsq::decode(bytes); auto rgb = gsq::render(b, scale, &w, &h);`. `gsq_view.cpp` is the same command-line tool as the Rust one. Build with GCC 16.2 (WinLibs, `%LOCALAPPDATA%\winlibs-gcc16\mingw64\bin`): `g++ -O3 -march=native -std=c++17 gsq_view.cpp -o gsq_view.exe -static`.
+- **Rust (`native/rust/`):** `gsq_view.exe IN.gsq OUT.png [--scale 4] [--csv blobs.csv]`. Build: `cargo build --release --offline` with `%USERPROFILE%\.cargo\bin` and the MinGW `bin` on PATH.
+- **C++ (`native/cpp/`):** `gsq.hpp` is a single-header library (C++17, no dependencies), used as `gsq::Blobs b = gsq::decode(bytes); auto rgb = gsq::render(b, scale, &w, &h);`. `gsq_view.cpp` is the same command-line tool as the Rust one. Build with GCC 16.2 (WinLibs, `%LOCALAPPDATA%\winlibs-gcc16\mingw64\bin`): `g++ -O3 -march=native -std=c++17 gsq_view.cpp -o gsq_view.exe -static`.
 
 Both read `GSQ2`, `GSQ5` and every `GSQ4` option: Beta blobs, adaptive shape precision, the symbol layer, boxes and the bucketed columns. Both match the Python decoder within 1 brightness level on every file tested. At other scales, box corners are rounded to whole pixels.
 
-## GPU kernel in CUDA C++: `gsq_cuda/`
+## GPU kernel in CUDA C++: `native/cuda/`
 
 - `splat.cu` holds the forward and hand-written backward pass for Gaussian and Beta blobs, with one 32×8 thread block per blob. Its gradients match PyTorch within float rounding.
-- It's built as `gsq_splat.dll` with `gsq_cuda\build.bat` (portable MSVC 14.44 + CUDA 12.8, sm_120) and called through ctypes.
+- It's built as `gsq_splat.dll` with `native\cuda\build.bat` (portable MSVC 14.44 + CUDA 12.8, sm_120) and called through ctypes.
 - `model.render` picks CUDA, then Triton (Gaussian only), then PyTorch. `GSQ_KERNEL=…` forces one.
 
 ## Speed (RTX 5060)

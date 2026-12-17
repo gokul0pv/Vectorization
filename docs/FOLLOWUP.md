@@ -1,5 +1,7 @@
 # GSQ follow-up experiments
 
+> **Paths (17 December):** the repository was reorganised. Scripts named below now live in `tools/` (bench, make_*, get_*, publish_samples, rescore*, train_init), `experiments/` (exp_*) and `tests/` (test_*); `gsq_cpp/`, `gsq_rs/` and `gsq_cuda/` are now `native/cpp/`, `native/rust/` and `native/cuda/`. These notes keep the old names as they were written.
+
 30 November 2026. The starting revision was `4941c6e`. Quality measurements use RGB PSNR on decoded 8-bit pixels unless specified. File-size budgets include framing and all payloads.
 
 | Experiment | Measured result | Decision |

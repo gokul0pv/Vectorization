@@ -1,4 +1,4 @@
-"""PyTorch autograd wrapper for the CUDA C++ kernels in gsq_cuda/gsq_splat.dll.
+"""PyTorch autograd wrapper for the CUDA C++ kernels in native/cuda/gsq_splat.dll.
 
 Loaded with ctypes (no torch C++ extension, no ninja). Raises ImportError
 when the DLL is missing so model.render can fall back to Triton / PyTorch.
@@ -9,7 +9,7 @@ from pathlib import Path
 
 import torch
 
-_DLL = Path(__file__).resolve().parent.parent / "gsq_cuda" / "gsq_splat.dll"
+_DLL = Path(__file__).resolve().parent.parent / "native" / "cuda" / "gsq_splat.dll"
 if not _DLL.exists():
     raise ImportError(f"{_DLL} not built")
 _lib = ctypes.CDLL(str(_DLL))

@@ -209,53 +209,81 @@ GSP also stores screenshots **exactly**. On the 14 real-renderer screenshots it 
 
 ## Repository layout
 
+```
+.
+├── gsimg/          Python library: encoders, decoders, models, native coder bindings
+├── native/
+│   ├── cpp/        C++ decoders: gsq.hpp, gsr.hpp, pal.hpp, mix.hpp, gsq_view.cpp
+│   ├── rust/       Rust decoder gsq_view (.gsq files)
+│   └── cuda/       CUDA C++ blob renderer (gsq_splat.dll)
+├── tools/          Command-line tools: benchmark, figures, test pictures, downloads
+├── experiments/    One script per experiment (exp_*.py); results in results/
+├── tests/          Round-trip tests: Python and C++ decoders must match exactly
+├── testimgs/       Screenshot test pictures (drawn and real-renderer)
+├── open_images/    56 public-domain / CC0 / NASA test pictures with sources
+├── samples/        Sample files and their decoded outputs
+├── models/         Weights of the learned initialiser
+├── results/        Benchmark numbers (JSON)
+└── docs/           Technical notes, lab notes, research map, figures
+```
+
 | Path | What |
 |---|---|
 | `gsimg/hybrid.py` | **GSH1:** the one encoder; finds photo tiles and splits the picture between GSP and GSRC |
-| `gsimg/pal.py`, `gsq_cpp/pal.hpp` | **GSP:** colour-index coder for screenshots and flat art |
-| `gsimg/resid.py`, `gsimg/tree.py`, `gsq_cpp/gsr.hpp`, `gsq_cpp/mix.hpp` | **GSR2–GSRC:** photo transform coder and its context-mixing coefficient coder |
+| `gsimg/pal.py`, `native/cpp/pal.hpp` | **GSP:** colour-index coder for screenshots and flat art |
+| `gsimg/resid.py`, `gsimg/tree.py`, `native/cpp/gsr.hpp`, `native/cpp/mix.hpp` | **GSR2–GSRC:** photo transform coder and its context-mixing coefficient coder |
 | `gsimg/model.py` | Blob model, renderer (CUDA, Triton or PyTorch kernel), CUDA-graph fitting loop |
 | `gsimg/rects.py` | Boxes: finding flat regions and lines |
 | `gsimg/symbols.py` | Symbol layer: finding repeated shapes; the layered model and its fit |
 | `gsimg/sq.py` | `.gsq` codec: learned quantisation, adaptive precision |
 | `gsimg/ac.py`, `gsimg/ac_native.cpp` | Arithmetic coders (Python and native) |
-| `gsimg/tri.py`, `gsimg/cuda_splat.py`, `gsq_cuda/` | GPU kernels: Triton and CUDA C++ |
-| `gsq_rs/` | Rust decoder `gsq_view` (`--scale`, `--csv`) |
-| `gsq_cpp/` | C++ decoders: single-header `gsq.hpp` + `gsq_view.cpp` |
-| `bench.py` | Fit, compress, decode, compare against JPEG / WebP / AVIF / JPEG XL |
-| `exp_auto.py`, `exp_gsp.py`, `exp_gsp_real.py`, `exp_shots.py` | The GSH1 and GSP benchmarks behind the charts above |
-| `make_readme_figs.py` | The result pictures at the top of this README |
-| `make_charts.py`, `make_figure.py` | The history charts and figures |
-| `make_screens.py`, `testimgs/` | Screenshot test pictures (drawn and real-renderer) |
-| `samples/` | Sample shape files and their outputs |
-| `open_images/` | 56 public-domain / CC0 / NASA test pictures with sources ([list](open_images/README.md)) |
-| `results/` | Benchmark numbers for every milestone (JSON) |
+| `gsimg/tri.py`, `gsimg/cuda_splat.py`, `native/cuda/` | GPU kernels: Triton and CUDA C++ |
+| `native/rust/` | Rust decoder `gsq_view` (`--scale`, `--csv`) |
+| `native/cpp/` | C++ decoders: single-header `gsq.hpp` + `gsq_view.cpp` (reads every format) |
+| `tools/bench.py` | Fit, compress, decode, compare against JPEG / WebP / AVIF / JPEG XL |
+| `tools/make_readme_figs.py` | The result pictures at the top of this README |
+| `tools/make_charts.py`, `tools/make_figure.py` | The history charts and figures |
+| `tools/make_tests.py`, `tools/make_screens.py` | Screenshot test pictures (drawn and real-renderer) |
+| `tools/get_kodak.sh`, `tools/get_open_images.py` | Download the Kodak set and the open test pictures |
+| `experiments/exp_auto.py`, `exp_gsp.py`, `exp_gsp_real.py`, `exp_shots.py` | The GSH1 and GSP benchmarks behind the charts above |
+| `tests/` | `test_gsp.py`, `test_gsr2.py`, `test_ac_native.py` |
 | `docs/TECHNICAL.md` | File formats, commands, everything tried |
 | `docs/FOLLOWUP.md` | Dated lab notes from 30 November on |
 | `docs/RESEARCH.md` | Research map: papers, books and open source, 1980 to 2026 |
 
-The Kodak photos and some Windows wallpapers used in tests are not included (copyright); `get_kodak.sh` downloads Kodak.
+The Kodak photos and some Windows wallpapers used in tests are not included (copyright); `tools/get_kodak.sh` downloads Kodak.
 
 ## Run
 
+Run everything from the repository root. Scripts in `tools/`, `experiments/` and `tests/` find the library on their own.
+
 ```bash
 # Python 3.12; torch with CUDA for the blob fitter; pillow-jxl-plugin optional
+pip install -r requirements.txt
+
+# build the native coder (needed by GSP, GSR and GSH1) and the C++ viewer
+g++ -O2 -shared -static -o gsimg/ac_native.dll gsimg/ac_native.cpp
+g++ -O3 -march=native -std=c++17 native/cpp/gsq_view.cpp -o native/cpp/gsq_view.exe -static
+
+# tests: Python and C++ decoders give exactly the encoder's picture
+python tests/test_gsp.py
+python tests/test_gsr2.py
 
 # one encoder for any picture: GSH1 vs AVIF over a quality range
-python exp_auto.py
+python experiments/exp_auto.py
 
 # shape files: fit + benchmark
-python bench.py my_image.png --n 4000,8000 --lam 0.2,0.8 --tag test
-python bench.py my_screenshot.png --n 1000,2000 --lam 0.02,0.05 --symbols --tag test
+python tools/bench.py my_image.png --n 4000,8000 --lam 0.2,0.8 --tag test
+python tools/bench.py my_screenshot.png --n 1000,2000 --lam 0.02,0.05 --symbols --tag test
 
-# decode a .gsq anywhere (no Python, no GPU)
-gsq_cpp/gsq_view.exe out/my_image_8000_sq_0.8.gsq picture.png --scale 4 --csv blobs.csv
+# decode any file (no Python, no GPU)
+native/cpp/gsq_view.exe out/my_image_8000_sq_0.8.gsq picture.png --scale 4 --csv blobs.csv
 
 # rebuild the README result pictures
-python make_readme_figs.py
+python tools/make_readme_figs.py
 ```
 
-Build commands for the Rust, C++ and CUDA parts are in [docs/TECHNICAL.md](docs/TECHNICAL.md).
+Build commands for the Rust and CUDA parts are in [docs/TECHNICAL.md](docs/TECHNICAL.md).
 
 ## Further reading
 
