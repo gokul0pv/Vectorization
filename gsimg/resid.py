@@ -43,12 +43,15 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from . import ac, tree
+from . import ac, loopf, tree
 
 MAGIC = b"GSR3"   # GSR4 (DC prediction) is chosen per file when it is smaller; see encode()
 SCHEME = {b"GSR2": 0, b"GSR3": 1, b"GSR4": 2}
 TREE_SCHEME = {b"GSR5": (0, 0, 8), b"GSR6": (1, 0, 8), b"GSR7": (0, 2, 8), b"GSR8": (1, 2, 8), b"GSR9": (0, 3, 8),
-               b"GSRA": (1, 3, 8), b"GSRB": (0, 3, 4), b"GSRC": (1, 3, 4)}   # gsimg/tree.py: (DC prediction, activity mode, smallest leaf)
+               b"GSRA": (1, 3, 8), b"GSRB": (0, 3, 4), b"GSRC": (1, 3, 4),
+               b"GSRD": (0, 3, 4), b"GSRE": (1, 3, 4)}   # gsimg/tree.py: (DC prediction, activity mode, smallest leaf)
+LOOPF_MAGIC = {b"GSRB": b"GSRD", b"GSRC": b"GSRE"}   # + loop filter section (gsimg/loopf.py)
+LOOPF = True       # GSRB / GSRC files get the loop filter when it pays (GSRD / GSRE)
 SMALL = True       # with AMODE 3: 4x4 leaves too (GSRB / GSRC)
 AMODE = 3          # tree coder for new files: 0 base activity (GSR5/6), 2 causal activity (GSR7/8), 3 mixing coder (GSR9/GSRA)
 DCPRED = True     # also try GSR4 (GSR6 with TREE) and keep the smaller file
@@ -196,10 +199,17 @@ def encode(img, gsq=b"", step=4.0, chroma=1.15):
                           AMODE, cs)
             data = enc.finish()
             if best is None or len(data) < len(best[1]):
-                best = ({v: k for k, v in TREE_SCHEME.items()}.get((int(dc), AMODE, cs), b"GSR?"), data, qs, lv)
+                best = ({v: k for k, v in TREE_SCHEME.items() if k not in LOOPF_MAGIC.values()}.get((int(dc), AMODE, cs), b"GSR?"),
+                        data, qs, lv)
         magic, data, qs, lv = best
+        rec = _reconstruct_tree(base, qs, steps, lv, H, W, cs)[:H0, :W0]
+        sec = b""
+        if LOOPF and magic in LOOPF_MAGIC:
+            sec, rec = loopf.encode(rec, img[:H0, :W0], step)
+            if sec:
+                magic, data = LOOPF_MAGIC[magic], struct.pack("<I", len(sec)) + sec + data
         head = HEAD.pack(magic, H0, W0, np.float32(step), np.float32(chroma), *edges.tolist(), len(gsq))
-        return head + gsq + data, _reconstruct_tree(base, qs, steps, lv, H, W, cs)[:H0, :W0]
+        return head + gsq + data, rec
     coefs = [_blocks(res[ch])[:, ZZ] for ch in range(3)]
     best = None
     for magic in ((MAGIC, b"GSR4") if DCPRED and MAGIC == b"GSR3" else (MAGIC,)):
@@ -241,11 +251,17 @@ def decode(buf):
     gsq = bytes(buf[HEAD.size:HEAD.size + n])
     base = _pad(render_base(gsq) if gsq else np.full((H0, W0, 3), 128, np.uint8), m)
     act = np.searchsorted(edges, _energy(base)).astype(np.int32)
-    dec = ac.Decoder(buf[HEAD.size + n:])
+    o = HEAD.size + n
+    sec = b""
+    if magic in LOOPF_MAGIC.values():
+        (m,) = struct.unpack_from("<I", buf, o)
+        sec, o = bytes(buf[o + 4:o + 4 + m]), o + 4 + m
+    dec = ac.Decoder(buf[o:])
     if magic in TREE_SCHEME:
         dc, am, cs = TREE_SCHEME[magic]
         size, qs = tree.get(dec, H // cs, W // cs, act, dc, am, cs)
-        return _reconstruct_tree(base, qs, _steps(step, chroma), tree.leaves(size, cs), H, W, cs)[:H0, :W0]
+        rec = _reconstruct_tree(base, qs, _steps(step, chroma), tree.leaves(size, cs), H, W, cs)[:H0, :W0]
+        return loopf.decode(sec, rec, step)
     nb = (H // 8) * (W // 8)
     qs = []
     for ch in range(3):

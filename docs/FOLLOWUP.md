@@ -683,3 +683,20 @@ Still open: the edge pixels on fades (anti-aliased text and icons over a gradien
 The photo "+" is the 91–98 dB near-lossless point only (it gets smaller by 0.05–0.5% at 1 dB less; BD-rate interpolates it from 47 dB); every lossy photo file is identical. qt_dashboard +0.17% is the same: every lossy file is the same or smaller at equal PSNR. Encoding 1.03–1.17× as long. Python and C++ exact inside GSH1 (`test_gsp.py`, step 5, near 1).
 - **On by default** (`PICK_BSYM = True`, `BSYM_NO_GROW = True`). Results: `results/bsym_gsh.json` (always on), `results/bsym_pick.json` (J only), `results/bsym_pick2.json` (kept).
 - **Near byte, rescored the same way** (16 December table): synthetic −0.22%, Qt / matplotlib −1.32% (8/8), Chromium −0.98%, ClearType −1.73%, photos −0.04% / −0.18%, own screenshots −0.77%. Same signs, larger than first recorded; lossless files unchanged.
+
+## GSRD / GSRE: a loop filter trained per picture (18 December)
+
+- **Idea.** After decoding and deblocking, a small filter fixes what the quantiser smeared. The encoder knows the original, so it solves the filter taps by least squares for that one picture and sends them (a few hundred bytes at most).
+- **Estimate first** (`experiments/exp_alf.py`, 6 Kodak + 8 open pictures, 10 steps, side bits counted): one filter per channel −0.4% / −0.5%; 6 activity classes −1.0% / −0.6%; + clipped taps −1.1% / −0.7%; real tap costs (Exp-Golomb) −1.2% / −0.9%; filtering **R, G, B** instead of Y, Co, Cg **−1.5% / −1.3%**. Direction classes (18) were no better than 6 activity classes.
+- **Kept** (`gsimg/loopf.py`, `native/cpp/loopf.hpp`): integer only. Class per pixel from luma r + 2g + b (|2L − L₋ − L₊| both ways, summed over 5×5, 6 levels). Per channel: on/off, clip (none, 1, 2 or 4 steps), per class on/off and 12 taps in 1/128 acting on clip(x(p+o) − x(p)) + clip(x(p−o) − x(p)) of a 7×7 diamond (DC kept), and a flag per 64×64 area. Kept by SSE + 0.12·step²·bits. The section is written raw (MSB first, signed Exp-Golomb k = 1).
+- **Format:** GSRD / GSRE = GSRB / GSRC + `u32 length | section` after the base; when no channel pays, the file stays GSRB / GSRC. `resid.LOOPF = True` (default). `gsq_view` reads both alone and inside GSH1. `test_gsr2.py` (Python and C++ exact, diff 0, with and without a blob base) and `test_gsp.py` (GSH1) pass.
+- **Real files** (`experiments/exp_loopf_real.py`, every file decoded and checked; `results/loopf_real.json`):
+
+| Set | loop filter vs GSRB / GSRC | vs AVIF | vs JPEG XL |
+|---|---|---|---|
+| Kodak 6 (tuning) | −1.54% (6/6) | −16.7% → −18.2% | −31.0% → −32.4% |
+| Kodak 24 | **−1.33%** (24/24) | −16.6% → **−17.9%** | −28.6% → −29.8% |
+| open 8 (held out) | **−1.31%** (7/8, nasa_19 0.00%) | −15.0% → −16.5% | −30.4% → −31.9% |
+
+  The poster commons_14 gains most (−5.0%; vs AVIF −0.3% → −6.6%). AVIF here is Pillow's default speed 6.
+- **Cost:** encoding about 2.2× as long (the Python fit tries 4 clips per channel); decoding adds one 7×7 pass.

@@ -7,7 +7,7 @@ It started as one question: *can a picture be stored as shapes instead of pixels
 | Part of the picture | What stores it | Idea in one line |
 |---|---|---|
 | Flat colour, text, UI, charts | **GSP**, a colour-index coder | Most pixels repeat a neighbour's colour or one seen before, so it predicts which one and stores only the surprise. |
-| Photos | **GSRC**, a transform coder | Like AVIF/JPEG (4×4 to 32×32 blocks), with a stronger context-mixing entropy coder. |
+| Photos | **GSRC / GSRE**, a transform coder | Like AVIF/JPEG (4×4 to 32×32 blocks), with a stronger context-mixing entropy coder and a loop filter the encoder trains on each picture. |
 | Gloss, gradients, art (the original idea) | **Blobs + boxes + symbols** (`.gsq`) | The picture as soft ellipses, rectangles and repeated letter shapes. It can be redrawn at any size and read as a list of parts. |
 
 **GSH1** splits a screenshot into tiles, sends photo tiles to GSRC and everything else to GSP. That is the encoder behind the results below.
@@ -153,7 +153,7 @@ flowchart TB
     V[v1–v6 · Blobs, learned quantisation,<br/>adaptive precision<br/>beats AVIF on renders]:::done
     SB[Symbol layer + boxes<br/>text 6× → 0.95× AVIF, UI 8× → 2× AVIF]:::done
     S1[Speed · CUDA kernels + graphs,<br/>Rust and C++ decoders]:::done
-    R[GSR2 → GSRC photo coder<br/>transforms + context mixing<br/>photos −16.6% vs AVIF]:::done
+    R[GSR2 → GSRE photo coder<br/>transforms + context mixing<br/>+ trained loop filter<br/>photos −17.9% vs AVIF]:::done
     GP[GSP colour-index coder<br/>screenshots −57% vs AVIF]:::done
     GH[GSH1 one encoder for all<br/>smaller than AVIF on 23/23]:::done
     SH[15 Dec · real screenshots −37%,<br/>lossy GSP 4× faster]:::done
@@ -231,7 +231,8 @@ GSP also stores screenshots **exactly**. On the 14 real-renderer screenshots it 
 |---|---|
 | `gsimg/hybrid.py` | **GSH1:** the one encoder; finds photo tiles and splits the picture between GSP and GSRC |
 | `gsimg/pal.py`, `native/cpp/pal.hpp` | **GSP:** colour-index coder for screenshots and flat art |
-| `gsimg/resid.py`, `gsimg/tree.py`, `native/cpp/gsr.hpp`, `native/cpp/mix.hpp` | **GSR2–GSRC:** photo transform coder and its context-mixing coefficient coder |
+| `gsimg/resid.py`, `gsimg/tree.py`, `native/cpp/gsr.hpp`, `native/cpp/mix.hpp` | **GSR2–GSRE:** photo transform coder and its context-mixing coefficient coder |
+| `gsimg/loopf.py`, `native/cpp/loopf.hpp` | **Loop filter** of GSRD / GSRE: 7×7 filter trained by the encoder per picture |
 | `gsimg/model.py` | Blob model, renderer (CUDA, Triton or PyTorch kernel), CUDA-graph fitting loop |
 | `gsimg/rects.py` | Boxes: finding flat regions and lines |
 | `gsimg/symbols.py` | Symbol layer: finding repeated shapes; the layered model and its fit |

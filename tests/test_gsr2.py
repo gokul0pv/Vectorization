@@ -1,4 +1,4 @@
-"""GSR3..GSRC round trip: the Python decoder must give exactly the encoder's
+"""GSR3..GSRE round trip: the Python decoder must give exactly the encoder's
 picture, and the C++ viewer (native/cpp/gsq_view.exe) exactly the same (both
 rebuild the residual with the same doubles: no fused multiply-add in gsr.hpp).
 Uses the committed samples (any size; padded to 8x8 blocks) as bases. usage: python tests/test_gsr2.py"""
@@ -17,9 +17,12 @@ worst = 0
 for d in ("ribbons", "spheres", "earthrise"):
     img = np.asarray(Image.open(ROOT / "samples" / d / "original.png").convert("RGB"))
     g = (ROOT / "samples" / d / f"{d}.gsq").read_bytes()
-    for base, step, (tr, am, sm) in [(b, s, t) for t in ((False, 3, False), (True, 2, False), (True, 3, False), (True, 3, True)) for b in (b"", g) for s in (2.4, 8.0, 30.0)]:
+    for base, step, (tr, am, sm, lf) in [(b, s, t) for t in ((False, 3, False, False), (True, 2, False, False), (True, 3, False, False),
+                                                              (True, 3, True, False), (True, 3, True, True))
+                                         for b in (b"", g) for s in (2.4, 8.0, 30.0)]:
         if True:
-            resid.TREE, resid.AMODE, resid.SMALL = tr, am, sm   # GSR3/4 (8x8); GSR7/8 (8/16/32); GSR9/A (mixing coder); GSRB/C (+4x4)
+            # GSR3/4 (8x8); GSR7/8 (8/16/32); GSR9/A (mixing coder); GSRB/C (+4x4); GSRD/E (+loop filter)
+            resid.TREE, resid.AMODE, resid.SMALL, resid.LOOPF = tr, am, sm, lf
             buf, rec = resid.encode(img, base, step)
             py = resid.decode(buf)
             assert np.array_equal(py, rec), (d, step)
