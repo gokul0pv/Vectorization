@@ -38,7 +38,7 @@ if ac.NATIVE:
                          ("rc9_get", [_v, _i, _i, _v, _v, _v, _v, _l, _l, _v, _v]),
                          ("rc9_put_rdo", [_v, _i, _i, _v, _v, _v, _v, _v, _l, _l, _v, _v, _d]),
                          ("rcB_part_put", [_v, _v, _l, _l, _i]), ("rcB_part_get", [_v, _v, _l, _l, _i]),
-                         ("est_bits", [_v, _l, _l, _l, _v, _d, _v]),
+                         ("est_bits", [_v, _l, _l, _l, _v, _d, _v, _v, _v]),
                          ("rcB_get", [_v, _i, _i, _v, _v, _v, _v, _l, _l, _v, _v, _i]),
                          ("rcB_put_rdo2", [_v, _i, _i, _v, _v, _v, _v, _v, _l, _l, _v, _v, _d, _i, _v, _v, _d])):
         _fn = getattr(ac._lib, _name)
@@ -95,14 +95,21 @@ def _med_dc(q, bw):
     return q
 
 
-def _est_bits(q, n, bw, dcpred):
+def _est_bits(q, n, bw, dcpred, state=None):
     """Ideal adaptive code length per block (estimate for the partition choice;
-    native: ac_native.cpp est_bits)."""
+    native: ac_native.cpp est_bits). state: a dict, empty at first, to go on with
+    the rows of blocks below those of the last call."""
+    state = {} if state is None else state
+    raw, above = state.get("raw"), state.get("above")
+    last = q[-bw:].copy()
     if dcpred:
-        q = _med_dc(q, bw)
+        q = _med_dc(q, bw) if raw is None else _med_dc(np.concatenate([raw, q]), bw)[bw:]
     q, band = np.ascontiguousarray(q, np.int64), T[n][3].astype(np.int64)
+    counts = state.setdefault("counts", np.zeros((36, 17), np.int64))
     b = np.empty(q.shape)
-    ac._lib.est_bits(q.ctypes.data, len(q), n * n, bw, band.ctypes.data, INC, b.ctypes.data)
+    ac._lib.est_bits(q.ctypes.data, len(q), n * n, bw, band.ctypes.data, INC, b.ctypes.data, counts.ctypes.data,
+                     None if above is None else above.ctypes.data)
+    state["raw"], state["above"] = last, q[-bw:].copy()
     return b.sum(1)
 
 
@@ -113,21 +120,41 @@ def choose(res, steps, deadzone, dcpred, sizes=SIZES):
 
 def choose_each(res, steps, deadzone, dcpreds, sizes=SIZES):
     """choose for each of dcpreds; the transforms are shared."""
+    for parts, _ in choose_rows(res, steps, deadzone, dcpreds, sizes):
+        pass
+    return parts
+
+
+ROWS = 128   # height of the strips of choose_rows (a multiple of 32)
+
+
+def choose_rows(res, steps, deadzone, dcpreds, sizes=SIZES):
+    """choose_each from top to bottom: after each strip, (the partitions so far, the bits
+    so far, estimated with the best single block size)."""
     H, W = res.shape[1:]
-    Js = [{} for _ in dcpreds]
-    for n in sizes:
-        js = [0.0] * len(dcpreds)
-        for ch in range(3):
-            c = blocks(res[ch], n)
-            s = steps[ch]
-            q = np.sign(c) * np.floor(np.abs(c) / s + 0.5 - deadzone)
-            e = ((c - q * s) ** 2).sum(1)
-            q = q.astype(np.int64)
-            for i, dc in enumerate(dcpreds):
-                js[i] = js[i] + e + LAM_SPLIT * s * s * _est_bits(q, n, W // n, dc)
-        for J, j in zip(Js, js):
-            J[n] = j.reshape(H // n, W // n)
-    return [_partition(J, steps, sizes) for J in Js]
+    states = {}
+    done, bits = [[] for _ in dcpreds], dict.fromkeys(sizes, 0.0)
+    for y in range(0, H, ROWS):
+        part = res[:, y:y + ROWS]
+        h = part.shape[1]
+        Js = [{} for _ in dcpreds]
+        for n in sizes:
+            js = [0.0] * len(dcpreds)
+            for ch in range(3):
+                c = blocks(part[ch], n)
+                s = steps[ch]
+                q = np.sign(c) * np.floor(np.abs(c) / s + 0.5 - deadzone)
+                e = ((c - q * s) ** 2).sum(1)
+                q = q.astype(np.int64)
+                for i, dc in enumerate(dcpreds):
+                    b = _est_bits(q, n, W // n, dc, states.setdefault((n, ch, i), {}))
+                    js[i] = js[i] + e + LAM_SPLIT * s * s * b
+                    bits[n] += b.sum() / len(dcpreds)
+            for J, j in zip(Js, js):
+                J[n] = j.reshape(h // n, W // n)
+        for d, J in zip(done, Js):
+            d.append(_partition(J, steps, sizes))
+        yield [np.ascontiguousarray(np.concatenate(d)) for d in done], min(bits.values())
 
 
 def _partition(J, steps, sizes):

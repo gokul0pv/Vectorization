@@ -8,7 +8,7 @@ import numpy as np
 from PIL import Image
 
 import _root  # noqa: F401  (repo root, tools/, experiments/ on sys.path)
-from gsimg import hybrid, loopf, pal, resid, tree
+from gsimg import ac, hybrid, loopf, pal, resid, tree
 
 ROOT = Path(__file__).resolve().parents[1]
 dash = np.asarray(Image.open(ROOT / "testimgs" / "real" / "qt_dashboard.png").convert("RGB"))
@@ -102,6 +102,21 @@ def test_photo_part_stops_only_when_its_bytes_pass():
         assert resid.encode(photo, b"", 6.0, stop=(np.array([limit]), np.array([own]), k)) is None
 
 
+def test_top_of_the_picture_is_coded_as_in_the_whole():
+    """resid._partitions relies on it: the same partition and the same levels, channel by channel."""
+    img = resid._pad(np.asarray(Image.open(ROOT / "open_images" / "commons_07.jpg").convert("RGB"))[:320, :256], 32)
+    res, steps, h = resid._ycc(img.astype(np.float64) - 128), resid._steps(6.0, 1.15), 96
+    whole = tree.choose_each(res, steps, resid.DEADZONE, (False, True), tree.SIZES4)
+    top = tree.choose_each(res[:, :h], steps, resid.DEADZONE, (False, True), tree.SIZES4)
+    for dc, a, b in zip((False, True), whole, top):
+        assert np.array_equal(a[:h // 4], b), dc
+        ea, eb = ac.Encoder(), ac.Encoder()
+        qa = resid._tree_put(ea, res, a, tree.leaves(a, 4), steps, None, dc, 4, None)
+        qb = resid._tree_put(eb, res[:, :h], b, tree.leaves(b, 4), steps, None, dc, 4, None)
+        assert all(np.array_equal(x[:len(y)], y) for x, y in zip(qa, qb)), dc
+        assert len(ea.finish()) > len(eb.finish())
+
+
 def test_early_stops_do_not_change_the_file():
     """The search with every part coded to its end must pick the same file."""
     stopped, real = [0, 0], (pal.encode, resid.encode)
@@ -135,6 +150,7 @@ def test_fit_gain_from_sums_is_the_error_it_saves():
     x = photo[..., 1].astype(np.int64)
     t = np.clip(x + rng.integers(-6, 7, x.shape), 0, 255)
     cl = loopf.classes(photo)
+    rec, img = np.ascontiguousarray(photo), np.repeat(t[..., None], 3, 2).astype(np.uint8)
     for c in (6, 255):
         F = loopf.feats(x, c)
         for lam in (0.5, 40.0):
@@ -148,8 +164,32 @@ def test_fit_gain_from_sums_is_the_error_it_saves():
                 n = sum(loopf.eg_bits(v) for v in w)
                 if (b ** 2).sum() - ((b - A @ (w / 128)) ** 2).sum() > lam * n:
                     want[k], bits = w, bits + n
-            got = loopf._fit_channel(x, t, F, loopf.members(cl), lam)
+            got = loopf._fit_channel(*loopf._sums(rec, img, cl.astype(np.uint8), 1, c), lam)
             assert np.array_equal(got[0], want) and got[1] == bits, (c, lam)
+
+
+def test_native_loop_filter_is_the_numpy_one():
+    """Sums over more than 8192 pixels of a class with the largest differences, odd sizes, all clips."""
+    rng = np.random.default_rng(3)
+    noise = (rng.integers(0, 2, (131, 197, 3)) * 255).astype(np.uint8)
+    for rec, img in ((photo[:70, :129], photo[1:71, 1:130]), (noise, 255 - noise), (noise[:2, :3], noise[1:3, 1:4])):
+        rec, img = np.ascontiguousarray(rec), np.ascontiguousarray(img)
+        cl = loopf.classes(rec)
+        for ch in range(3):
+            x, t = rec[..., ch].astype(np.int64), img[..., ch].astype(np.int64)
+            for c in (3, 24, 255):
+                F = loopf.feats(x, c)
+                n, G, r = loopf._sums(rec, img, cl.astype(np.uint8), ch, c)
+                for k in range(loopf.NC):
+                    A, b = F[cl == k].astype(np.int64), (t - x)[cl == k]
+                    assert n[k] == len(b) and np.array_equal(G[k], A.T @ A) and np.array_equal(r[k], A.T @ b), (ch, c, k)
+                taps = rng.integers(-2047, 2048, (loopf.NC, loopf.NT)) // rng.choice([1, 16, 200])
+                y, g = loopf._apply(rec, img, cl.astype(np.uint8), ch, c, taps)
+                want = loopf._filter(x, F, taps, cl)
+                e = (t - x) ** 2 - (t - want) ** 2
+                assert np.array_equal(y, want), (ch, c)
+                for i, j in np.ndindex(g.shape):
+                    assert g[i, j] == e[i * 64:i * 64 + 64, j * 64:j * 64 + 64].sum(), (ch, c, i, j)
 
 
 def test_threads_give_same_bytes():

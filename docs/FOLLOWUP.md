@@ -786,10 +786,45 @@ Measured in instructions, one thread, step 5, because other programs were using 
 - **Lossy colour-index coder** (`pal.hpp`): every option for a pixel also pays the "no" of the neighbours before it. Once λ times those bits reaches the best score so far, no later option can win, so the rest is not priced. On flat areas that is after the first neighbour. The first prediction is then used again for the coding.
 - **Parts that cannot win are given up** (`gsmix::Stop`, checked once per row): the flat part by its score so far, the photo part by its bytes, each with the score of the other part once that is known. Text screens gain most: as all photo they need 4 to 8 times the best score in bytes alone.
 - **Order of the candidates** (`encode_auto`): all photo and none first, the likelier one before the other; then the masks between, starting with the part that is likelier to be stopped. Ties still go to the first mask of the old order.
-- **Mixing model** (`mix.hpp`): loops over a fixed 12 inputs in 32-bit integers, so they vectorise. The decoder uses the same code.
+- **Mixing model** (`mix.hpp`): loops over a fixed 12 inputs in 32-bit integers. (Clang did not vectorise them after all; see the third round.) The decoder uses the same code.
 - **Partition choice** (`tree._est_bits`): native (`est_bits`), exactly equal to the numpy version.
 - **Loop filter fit** (`loopf._fit_channel`): the error saved is computed from the sums of products, not from the pixels again.
 
 `test_encode_auto.py` checks that the search picks the same file with and without the early stops. Pictures where photo tiles win gain least (`qt_dashboard` 1.7): there `tree.put` and the loop filter are now most of the work.
 
-Not measured: 3838 × 2070, the Windows PC, and clean wall-clock times. `gsimg/ac_native.dll` must be rebuilt on every machine.
+Not measured: the Windows PC. `gsimg/ac_native.dll` must be rebuilt on every machine.
+
+## Faster GSH1 encoding, third round, and 3838 × 2070 (23 December)
+
+Same files, less work. Against commit 1424455: 66 of 66 files byte-identical (27 pictures at steps 5 and 16, 4 photo crops at steps 1.2, 5 and 14), each decoded and checked, with the NEON code and with the plain loops that other machines use (`-DGSMIX_SCALAR`).
+
+Instructions, one thread, step 5:
+
+| Pictures | Before (10⁹) | After (10⁹) | Factor | Factor, plain loops |
+|---|---|---|---|---|
+| 14 real screenshots | 341 | 206 | 1.65 (1.21 to 2.08) | 1.49 |
+| 8 fade screens | 215 | 167 | 1.29 (1.11 to 1.52) | 1.19 |
+| 5 others (4 drawings, ribbons) | 41 | 27 | 1.49 (1.27 to 1.70) | 1.38 |
+| 4 photo crops, 3 steps | 362 | 256 | 1.42 (1.36 to 1.47) | 1.25 |
+| 3838 × 2070, screens | 668 | 384 | 1.74 | |
+| 3838 × 2070, screens and photos | 1387 | 894 | 1.55 | |
+
+**3838 × 2070** (`experiments/exp_big.py`: the real screenshots repeated; `mixed` has a photo in every third place). Another project was being built at the time, so the seconds are too high and only a guide:
+
+| Picture | Workers | Wall-clock s | CPU s | Peak memory, MB |
+|---|---|---|---|---|
+| screens | 1 | 95 | 67 | 1190 |
+| screens | 4 | 36 | 67 | 1411 |
+| mixed | 1 | 138 | 121 | 1158 |
+| mixed | 4 | 72 | 184 | 1562 |
+
+The old encoder, before the build started: 73 s (screens) and 154 s (mixed) with 1 worker, peak 1709 and 1679 MB.
+
+- **Mixing model** (`mix.hpp`): the sum and the weight update are written with NEON; the compiler had left them as scalar code.
+- **Coefficient walk:** neighbour blocks with only zeros are left out, and in empty surroundings the counters found for the last such block are used again (a coefficient there costs half). The rate estimate and the coding share the counters they look up.
+- **Colour-index walk** (`pal.hpp`): what depends only on the ids around a pixel is kept while they do not change; the counters of the neighbour questions are cached by surroundings.
+- **Loop filter fit** (`loopf.py`): sums and filtering are native. The sums are whole numbers, so the taps are the same. The numpy decoder is unchanged, so each decode checks the native code.
+- **Hopeless photo parts** (`resid._partitions`): the partition is chosen in strips of 128 rows. Once the estimated size passes 1.6 times what is left, the top is coded to be sure, and the rest is not analysed.
+- **Arithmetic coder:** a shift in place of a 128-bit division, as the total is always 4096.
+
+**Tried and dropped:** always coding the top eighth first (cost 4% where photo tiles win, and missed photos further down); writing the coder's bits in runs (no gain); `-O3` and `-mcpu` (no gain).

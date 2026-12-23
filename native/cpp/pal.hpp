@@ -68,9 +68,10 @@ int cbit(Model& M, IO& io, const uint64_t* ctx, int nin, int mix, int actx, int 
     return y;
 }
 
+inline uint64_t hv_more(uint64_t h, int64_t x) { return Model::hash(h ^ uint64_t(x + 0x1000)); }
 inline uint64_t hv(std::initializer_list<int64_t> v) {
     uint64_t h = 0x243F6A8885A308D3ULL;
-    for (int64_t x : v) h = Model::hash(h ^ uint64_t(x + 0x1000));
+    for (int64_t x : v) h = hv_more(h, x);
     return h;
 }
 
@@ -179,6 +180,22 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
         return e;
     };
     int64_t sse = 0;   // squared error so far (only with stop)
+    // Speed only: repeated surroundings give the same hashes, so they are kept.
+    std::array<int32_t, 10> around;   // the ids that the next lines were made from
+    around.fill(-2);
+    uint64_t hl = 0, hs = 0;
+    int32_t near6[6] = {};
+    int nnear = 0, p6 = 0, pred[3] = {}, act[3] = {};
+    int lg = 0;                       // bits of an index: 2^lg >= number of colours
+    struct Cand {                     // "is it neighbour k?": everything its contexts use, and their counters
+        std::array<int32_t, 7> ids;
+        uint64_t rest = ~uint64_t(0);
+        uint32_t* c[9];
+    };
+    constexpr int CB = 11;
+    std::vector<Cand> found(size_t(1) << CB);
+    uint64_t index_pre[6] = {};       // index(): hashes of {30..35, lg}
+    int index_lg = -1;
     for (int64_t y = 0; y < H; ++y) {
         if (stop && stop->passed(sse)) return -1;
         for (int64_t x = 0; x < W; ++x) {
@@ -193,26 +210,43 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
             }
             const int32_t w = at(y, x - 1), n = at(y - 1, x), ne = at(y - 1, x + 1), nw = at(y - 1, x - 1),
                           ww = at(y, x - 2), nn = at(y - 2, x);
-            const int32_t nb[6] = {w, n, ne, nw, ww, nn};
-            int32_t cand[7];
-            int nc = 0;
-            for (int32_t c : nb) {
-                if (c < 0) continue;
-                bool dup = false;
-                for (int k = 0; k < nc; ++k) dup |= cand[k] == c;
-                if (!dup) cand[nc++] = c;
+            const std::array<int32_t, 10> ar = {w, ww, nw, n, ne, nn, at(y - 2, x + 1), at(y - 1, x - 2), at(y - 1, x + 2), at(y - 2, x - 1)};
+            if (ar != around) {
+                around = ar;
+                nnear = 0;   // the distinct colours around
+                for (int32_t c : {w, n, ne, nw, ww, nn}) {
+                    if (c < 0) continue;
+                    bool dup = false;
+                    for (int k = 0; k < nnear; ++k) dup |= near6[k] == c;
+                    if (!dup) near6[nnear++] = c;
+                }
+                p6 = 0;
+                const int32_t pr[6][2] = {{w, n}, {w, nw}, {w, ne}, {n, nw}, {n, ne}, {nw, ne}};
+                for (int k = 0; k < 6; ++k) p6 |= int(pr[k][0] >= 0 && pr[k][0] == pr[k][1]) << k;
+                if (v2) {
+                    hl = hv({200, w, ww, nw, n, ne, nn, ar[6], ar[7], ar[8], ar[9]}) >> (64 - TB);
+                    hs = hv({201, w, nw, n, ne}) >> (64 - TB);
+                }
+                const int32_t pc = w >= 0 ? w : n;
+                for (int c = 0; c < 3; ++c) {   // new-colour prediction and local activity per channel
+                    pred[c] = pc >= 0 ? cols[size_t(pc)][size_t(c)] : 128;
+                    act[c] = 0;
+                    if (ver >= 3 && w >= 0 && n >= 0 && nw >= 0) {   // GSP3: MED of W, N, NW (as LOCO-I)
+                        const int a = cols[size_t(w)][size_t(c)], b = cols[size_t(n)][size_t(c)], d = cols[size_t(nw)][size_t(c)];
+                        pred[c] = int(gsmix::med(a, b, d));
+                        const int g = std::abs(a - d) + std::abs(b - d);
+                        act[c] = g == 0 ? 0 : g < 4 ? 1 : g < 12 ? 2 : g < 32 ? 3 : g < 96 ? 4 : 5;
+                    }
+                }
             }
-            int p6 = 0;
-            const int32_t pr[6][2] = {{w, n}, {w, nw}, {w, ne}, {n, nw}, {n, ne}, {nw, ne}};
-            for (int k = 0; k < 6; ++k) p6 |= int(pr[k][0] >= 0 && pr[k][0] == pr[k][1]) << k;
+            int32_t cand[7];
+            int nc = nnear;
+            std::copy(near6, near6 + 6, cand);
             const int hW = hw(y, x - 1), hN = hw(y - 1, x), hNE = hw(y - 1, x + 1), hNW = hw(y - 1, x - 1);
             const int rW = x > 0 ? std::min(run[size_t(i - 1)], 15) : 0;
             const int rN = y > 0 ? std::min(run[size_t(i - W)], 15) : 0;
             int32_t m = -1;   // match model (GSP2)
-            uint64_t hl = 0, hs = 0;
             if (v2) {
-                hl = hv({200, w, ww, nw, n, ne, nn, at(y - 2, x + 1), at(y - 1, x - 2), at(y - 1, x + 2), at(y - 2, x - 1)}) >> (64 - TB);
-                hs = hv({201, w, nw, n, ne}) >> (64 - TB);
                 const int32_t pl = tl[size_t(hl)], ps = ts[size_t(hs)];
                 m = pl >= 0 ? id[pl] : ps >= 0 ? id[ps] : -1;
                 bool dup = m < 0;
@@ -221,26 +255,22 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
             }
             const int ml = std::min(mlen, 7);
             const int64_t ns = int64_t(cols.size());
-            int lg = 0;
-            while ((int64_t(1) << lg) < ns) ++lg;
-            const int32_t pc = w >= 0 ? w : n;
-            int pred[3], act[3];   // new-colour prediction and local activity per channel
-            for (int c = 0; c < 3; ++c) {
-                pred[c] = pc >= 0 ? cols[size_t(pc)][size_t(c)] : 128;
-                act[c] = 0;
-                if (ver >= 3 && w >= 0 && n >= 0 && nw >= 0) {   // GSP3: MED of W, N, NW (as LOCO-I)
-                    const int a = cols[size_t(w)][size_t(c)], b = cols[size_t(n)][size_t(c)], d = cols[size_t(nw)][size_t(c)];
-                    pred[c] = int(gsmix::med(a, b, d));
-                    const int g = std::abs(a - d) + std::abs(b - d);
-                    act[c] = g == 0 ? 0 : g < 4 ? 1 : g < 12 ? 2 : g < 32 ? 3 : g < 96 ? 4 : 5;
-                }
-            }
+            while ((int64_t(1) << lg) < ns) ++lg;   // ns never falls
             const int pr0 = pred[0], pg = pred[1], pb = pred[2];
 
             // the three kinds of decision, as functions of the IO (real or cost estimate)
+            const std::array<int32_t, 7> ids = {w, n, ne, nw, ww, nn, m};   // they set cand, nc and p6
+            const uint64_t rest0 = uint64_t(((((((hW * 16 + hN) * 16 + hNE) * 16 + hNW) * 16 + rW) * 16 + rN) * 8 + ml) * 8);
+            const uint64_t slot0 = uint64_t(uint32_t(w)) * 0x9E3779B1u + uint64_t(uint32_t(n)) * 0x85EBCA77u +
+                                   uint64_t(uint32_t(nw)) * 0xC2B2AE3Du + uint64_t(uint32_t(ne)) * 0x27D4EB2Fu;
             auto cand_pred = [&](int k, Model::Pred& P) {   // "is it neighbour k?" (pure)
-                uint64_t ctx[9];
-                {
+                const int mix = k * 64 + p6, mix2 = 384 + (k * HB + hW) * HB + hN;
+                const uint64_t rest = rest0 + uint64_t(k);
+                Cand& F = found[size_t(((slot0 + rest) * 0x9E3779B97F4A7C15ULL) >> (64 - CB))];
+                if (F.rest != rest || F.ids != ids) {
+                    F.rest = rest;
+                    F.ids = ids;
+                    uint64_t ctx[9];
                     const int32_t ck = cand[k];
                     ctx[0] = hv({1, k, p6});
                     ctx[1] = hv({2, k, p6, hW, hN});
@@ -251,9 +281,10 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
                     ctx[6] = hv({7, k, hN, hNE, hW, hNW});
                     ctx[7] = hv({8, k, ck, w});
                     ctx[8] = hv({9, k, rN, p6, hNE});
-                    const int mix = k * 64 + p6, mix2 = 384 + (k * HB + hW) * HB + hN;
-                    M.predict(P, ctx, 9, mix, k < 6 ? mix : -1, mix2);
+                    M.find(F.c, ctx, 9);
                 }
+                std::copy(F.c, F.c + 9, P.c);
+                M.predict_found(P, 9, mix, k < 6 ? mix : -1, mix2);
             };
             Model::Pred first;         // cand_pred(0), if the encoder's choice below made it (the
             bool has_first = false;    // model does not change between that and the coding)
@@ -276,14 +307,18 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
             auto index = [&](auto& io2, int32_t target) {
                 int64_t v = 0;
                 uint64_t ctx[6];
+                if (index_lg != lg) {
+                    index_lg = lg;
+                    for (int j = 0; j < 6; ++j) index_pre[j] = hv({30 + j, lg});
+                }
                 for (int b = lg - 1; b >= 0; --b) {   // MSB first; node = the prefix so far
                     const int64_t node = (int64_t(1) << (lg - 1 - b)) | (v >> (b + 1));
-                    ctx[0] = hv({30, lg, node});
-                    ctx[1] = hv({31, lg, node, w});
-                    ctx[2] = hv({32, lg, node, n});
-                    ctx[3] = hv({33, lg, node, w, n});
-                    ctx[4] = hv({34, lg, node, ne});
-                    ctx[5] = hv({35, lg, node, hW});
+                    for (int j = 0; j < 6; ++j) ctx[j] = hv_more(index_pre[j], node);   // hv({30 + j, lg, node, ...})
+                    ctx[1] = hv_more(ctx[1], w);
+                    ctx[2] = hv_more(ctx[2], n);
+                    ctx[3] = hv_more(hv_more(ctx[3], w), n);
+                    ctx[4] = hv_more(ctx[4], ne);
+                    ctx[5] = hv_more(ctx[5], hW);
                     const int depth = std::min(lg - 1 - b, 15);
                     const int bit = cbit(M, io2, ctx, 6, MI + depth, -1, MI + 20 + depth, int((target >> b) & 1));
                     v |= int64_t(bit) << b;

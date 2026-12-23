@@ -43,6 +43,14 @@ struct Model {
     }
 };
 
+// v * rng / total, rounded down (v <= total, rng <= 2^32). The mixing coders always use
+// total 4096; the 128-bit division is only needed from 2^31 up.
+inline uint64_t scale(uint64_t v, uint64_t rng, uint64_t total) {
+    if (total == 4096) return v * rng >> 12;
+    if (total < (1ull << 31)) return v * rng / total;
+    return uint64_t((unsigned __int128)v * rng / total);
+}
+
 struct Enc {
     uint64_t low = 0, high = MASK, under = 0;
     std::vector<uint8_t> bytes;
@@ -54,8 +62,8 @@ struct Enc {
     }
     void code(uint64_t lo, uint64_t hi, uint64_t total) {
         uint64_t rng = high - low + 1;
-        high = low + (unsigned __int128)hi * rng / total - 1;
-        low = low + (unsigned __int128)lo * rng / total;
+        high = low + scale(hi, rng, total) - 1;
+        low = low + scale(lo, rng, total);
         while (((low ^ high) & HALF) == 0) {
             unsigned b = unsigned(low >> 31);
             bit(b);
@@ -115,8 +123,8 @@ struct Dec {
     }
     void narrow(uint64_t lo, uint64_t hi, uint64_t total) {
         uint64_t rng = high - low + 1;
-        high = low + (unsigned __int128)hi * rng / total - 1;
-        low = low + (unsigned __int128)lo * rng / total;
+        high = low + scale(hi, rng, total) - 1;
+        low = low + scale(lo, rng, total);
         while (((low ^ high) & HALF) == 0) {
             code_ = ((code_ << 1) & MASK) | rb();
             low = (low << 1) & MASK;
@@ -130,6 +138,7 @@ struct Dec {
     }
     uint64_t value(uint64_t total) {
         uint64_t rng = high - low + 1;
+        if (total < (1ull << 31)) return ((code_ - low + 1) * total - 1) / rng;
         return uint64_t(((unsigned __int128)(code_ - low + 1) * total - 1) / rng);
     }
     int64_t sym(Model& m) {
@@ -692,19 +701,21 @@ extern "C" {
 // each level of q (nb blocks of nn levels, zigzag order, bw blocks per row), context =
 // band x nonzeros so far (0, 1, 2+) x left + upper block's level (0, 1, 2+); levels from
 // 15 up add an Exp-Golomb code, nonzero ones a sign bit. inc: weight of one occurrence.
+// To go on below an earlier call: state (36 x 17, zeros at first) keeps the counts, above is
+// the last row of blocks before q (null: none).
 __declspec(dllexport) void est_bits(const int64_t* q, int64_t nb, int64_t nn, int64_t bw, const int64_t* band, double inc,
-                                    double* out) {
-    int64_t seen[36][16] = {}, total[36] = {};
+                                    double* out, int64_t* state, const int64_t* above) {
+    int64_t (*seen)[17] = reinterpret_cast<int64_t (*)[17]>(state);   // the last one of a row: the total
     for (int64_t b = 0; b < nb; ++b) {
         const int64_t* c = q + b * nn;
         const int64_t* l = b % bw ? c - nn : nullptr;
-        const int64_t* u = b >= bw ? c - bw * nn : nullptr;
+        const int64_t* u = b >= bw ? c - bw * nn : above ? above + b * nn : nullptr;
         int nz = 0;
         for (int64_t i = 0; i < nn; ++i) {
             const int64_t m = gsmix::iabs(c[i]);
             const int64_t lu = (l ? gsmix::iabs(l[i]) : 0) + (u ? gsmix::iabs(u[i]) : 0);
             const size_t ctx = size_t((band[i] * 3 + nz) * 3 + std::min<int64_t>(lu, 2)), s = size_t(std::min<int64_t>(m, 15));
-            double bits = -std::log2((1 + inc * double(seen[ctx][s]++)) / (16 + inc * double(total[ctx]++)));
+            double bits = -std::log2((1 + inc * double(seen[ctx][s]++)) / (16 + inc * double(seen[ctx][16]++)));
             if (m) {
                 int extra = 1;
                 if (m >= 15) {
@@ -813,5 +824,105 @@ __declspec(dllexport) void rcB_put_rdo_cost(void* e, int dcpred, int ch, const d
                     return xv < 0 ? -best : best;
                 }, cs);
     if (last >= 0) bits[last] += io.bits - mark;
+}
+}
+
+// ---- loop filter, encoder side (gsimg/loopf.py; the decoder is native/cpp/loopf.hpp) ----
+namespace {
+constexpr int LF_NT = 12, LF_NC = 6;
+constexpr int LF_OFFS[LF_NT][2] = {{0, 1}, {0, 2}, {0, 3}, {1, -2}, {1, -1}, {1, 0}, {1, 1}, {1, 2}, {2, -1}, {2, 0}, {2, 1}, {3, 0}};
+
+inline bool some(const int16_t* f) {   // is any of the 12 not 0
+    uint64_t a[3];
+    std::memcpy(a, f, sizeof a);
+    return (a[0] | a[1] | a[2]) != 0;
+}
+// One channel of an H x W x 3 picture with a 3 pixel border (edge pixels repeated),
+// read row by row as clipped symmetric differences (loopf.feats).
+struct LoopRows {
+    int64_t H, W, w;
+    std::vector<int16_t> p;
+    std::vector<int16_t> d, f;   // 12 x W and W x 12
+    LoopRows(const uint8_t* rec, int64_t H_, int64_t W_, int ch)
+        : H(H_), W(W_), w(W_ + 6), p(size_t((H_ + 6) * (W_ + 6))), d(size_t(W_ * LF_NT)), f(size_t(W_ * LF_NT)) {
+        for (int64_t y = 0; y < H + 6; ++y) {
+            const uint8_t* s = rec + std::min(std::max<int64_t>(y - 3, 0), H - 1) * W * 3 + ch;
+            for (int64_t x = 0; x < w; ++x) p[size_t(y * w + x)] = s[std::min(std::max<int64_t>(x - 3, 0), W - 1) * 3];
+        }
+    }
+    const int16_t* at(int64_t y) const { return p.data() + (y + 3) * w + 3; }
+    const int16_t* row(int64_t y, int c) {
+        const int16_t* v = at(y);
+        const int16_t lo = int16_t(-c), hi = int16_t(c);
+        for (int j = 0; j < LF_NT; ++j) {
+            const int64_t o = LF_OFFS[j][0] * w + LF_OFFS[j][1];
+            const int16_t *a = v + o, *b = v - o;
+            int16_t* out = d.data() + j * W;
+            for (int64_t x = 0; x < W; ++x) {
+                const int16_t da = int16_t(a[x] - v[x]), db = int16_t(b[x] - v[x]);
+                out[x] = int16_t(std::min(std::max(da, lo), hi) + std::min(std::max(db, lo), hi));
+            }
+        }
+        for (int64_t x = 0; x < W; ++x)
+            for (int j = 0; j < LF_NT; ++j) f[size_t(x * LF_NT + j)] = d[size_t(j * W + x)];
+        return f.data();
+    }
+};
+}
+
+extern "C" {
+// Per class of cls: the number of pixels, G = sum of f f' (12 x 12) and r = sum of
+// f (img - rec), over channel ch, with differences clipped to +-c.
+__declspec(dllexport) void loopf_sums(const uint8_t* rec, const uint8_t* img, const uint8_t* cls, int64_t H, int64_t W, int ch,
+                                      int c, int64_t* n, int64_t* G, int64_t* r) {
+    LoopRows rows(rec, H, W, ch);
+    struct Part { int32_t g[LF_NT][LF_NT], r[LF_NT], n; };   // 32-bit sums, emptied before they can overflow
+    Part part[LF_NC] = {};
+    auto empty = [&](int k) {
+        Part& q = part[k];
+        n[k] += q.n;
+        for (int i = 0; i < LF_NT; ++i) {
+            r[k * LF_NT + i] += q.r[i];
+            for (int j = 0; j < LF_NT; ++j) G[(k * LF_NT + i) * LF_NT + j] += q.g[i][j];
+        }
+        q = Part{};
+    };
+    for (int64_t y = 0; y < H; ++y) {
+        const int16_t *f = rows.row(y, c), *v = rows.at(y);
+        const uint8_t *t = img + y * W * 3 + ch, *k = cls + y * W;
+        for (int64_t x = 0; x < W; ++x, f += LF_NT) {
+            Part& q = part[k[x]];
+            if (!some(f)) { ++n[k[x]]; continue; }   // flat: adds nothing to the sums
+            const int16_t e = int16_t(t[x * 3] - v[x]);
+            for (int i = 0; i < LF_NT; ++i) {
+                const int16_t fi = f[i];
+                for (int j = 0; j < LF_NT; ++j) q.g[i][j] += int32_t(fi) * f[j];
+            }
+            for (int j = 0; j < LF_NT; ++j) q.r[j] += int32_t(e) * f[j];
+            if (++q.n == 8192) empty(k[x]);   // 8192 * 510^2 < 2^31
+        }
+    }
+    for (int k = 0; k < LF_NC; ++k) empty(k);
+}
+// Channel ch filtered with taps (6 x 12) into out (H x W); gain (per 64 x 64 area): the
+// squared error it saves against img.
+__declspec(dllexport) void loopf_apply(const uint8_t* rec, const uint8_t* img, const uint8_t* cls, int64_t H, int64_t W, int ch,
+                                       int c, const int32_t* taps, uint8_t* out, int64_t* gain) {
+    LoopRows rows(rec, H, W, ch);
+    const int64_t tw = (W + 63) / 64;
+    for (int64_t y = 0; y < H; ++y) {
+        const int16_t *f = rows.row(y, c), *v = rows.at(y);
+        const uint8_t *t = img + y * W * 3 + ch, *k = cls + y * W;
+        for (int64_t x = 0; x < W; ++x, f += LF_NT) {
+            if (!some(f)) { out[y * W + x] = uint8_t(v[x]); continue; }
+            const int32_t* w = taps + k[x] * LF_NT;
+            int32_t d = 0;   // at most 12 * 510 * 2047
+            for (int j = 0; j < LF_NT; ++j) d += w[j] * f[j];
+            const int z = std::min(std::max(v[x] + ((d + 64) >> 7), 0), 255);
+            out[y * W + x] = uint8_t(z);
+            const int e0 = t[x * 3] - v[x], e1 = t[x * 3] - z;
+            gain[y / 64 * tw + x / 64] += e0 * e0 - e1 * e1;
+        }
+    }
 }
 }

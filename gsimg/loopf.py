@@ -12,7 +12,11 @@ what lowers SSE + C_LAM * step^2 * bits.
 Section bits (MSB first, padded to a byte), per channel: on; if on: clip (2),
 class mask (6), the taps of each class on (signed Exp-Golomb k=1), area flags.
 exp_alf.py: about -1.5% bytes (Kodak 6), -1.3% (open 8) vs GSRB/GSRC."""
+import ctypes
+
 import numpy as np
+
+from . import ac
 
 OFFS = [(dy, dx) for dy in range(-3, 4) for dx in range(-3, 4)
         if abs(dy) + abs(dx) <= 3 and (dy > 0 or (dy == 0 and dx > 0))]   # 12 taps, half plane
@@ -24,6 +28,16 @@ QS = 7                 # taps in 1/128
 CTU = 64
 C_LAM = 0.12           # as hybrid.C_PICK: J = SSE (RGB) + C_LAM * step^2 * bits
 TAPMAX = 2047
+
+if ac.NATIVE:
+    if not hasattr(ac._lib, "loopf_sums"):
+        raise ImportError("gsimg/ac_native.dll is older than gsimg/ac_native.cpp: build it again (see README, Run)")
+    _v, _i, _l = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64
+    for _name, _args in (("loopf_sums", [_v, _v, _v, _l, _l, _i, _i, _v, _v, _v]),
+                         ("loopf_apply", [_v, _v, _v, _l, _l, _i, _i, _v, _v, _v])):
+        _fn = getattr(ac._lib, _name)
+        _fn.restype = None
+        _fn.argtypes = _args
 
 
 def _pad(x, r):
@@ -122,26 +136,37 @@ def eg_bits(v, k=1):
 
 
 # ---- encoder ----
-def members(cl):
-    """The pixels of each class, as flat indexes."""
-    return [np.flatnonzero(cl == c) for c in range(NC)]
+def _sums(rec, img, cl, ch, c):
+    """Per class: pixels (NC), sum of f f' (NC x 12 x 12) and of f (img - rec) (NC x 12),
+    f = feats of channel ch; cl: uint8 classes."""
+    n, G, r = np.zeros(NC, np.int64), np.zeros((NC, NT, NT), np.int64), np.zeros((NC, NT), np.int64)
+    ac._lib.loopf_sums(rec.ctypes.data, img.ctypes.data, cl.ctypes.data, *cl.shape, ch, c, n.ctypes.data, G.ctypes.data,
+                       r.ctypes.data)
+    return n, G.astype(np.float64), r.astype(np.float64)   # whole numbers, so exact
 
 
-def _fit_channel(x, t, F, mem, lam):
-    """mem: members(classes). Returns (taps NC x 12 int64, bits of the taps + class mask)."""
+def _apply(rec, img, cl, ch, c, taps):
+    """(channel ch filtered as _filter does, the squared error saved per 64x64 area)."""
+    H, W = cl.shape
+    y, g = np.empty((H, W), np.uint8), np.zeros((-(-H // CTU), -(-W // CTU)), np.int64)
+    taps = np.ascontiguousarray(taps, np.int32)
+    ac._lib.loopf_apply(rec.ctypes.data, img.ctypes.data, cl.ctypes.data, H, W, ch, c, taps.ctypes.data, y.ctypes.data,
+                        g.ctypes.data)
+    return y, g
+
+
+def _fit_channel(n, G, r, lam):
+    """n, G, r: _sums. Returns (taps NC x 12 int64, bits of the taps + class mask)."""
     taps = np.zeros((NC, NT), np.int64)
     bits = NC
-    e, F = (t - x).ravel(), F.reshape(-1, NT)
     for c in range(NC):
-        if len(mem[c]) < 64:
+        if n[c] < 64:
             continue
-        A, b = F[mem[c]].astype(np.float64), e[mem[c]].astype(np.float64)
-        G, r = A.T @ A, A.T @ b   # whole numbers, so exact
-        w = np.linalg.solve(G + 1e-3 * np.eye(NT), r)
+        w = np.linalg.solve(G[c] + 1e-3 * np.eye(NT), r[c])
         wi = np.clip(np.round(w * (1 << QS)), -TAPMAX, TAPMAX).astype(np.int64)
         d = wi / (1 << QS)
         tb = sum(eg_bits(v) for v in wi)
-        if 2 * d @ r - d @ G @ d > lam * tb:   # b.b - |b - A d|^2, the squared error saved
+        if 2 * d @ r[c] - d @ G[c] @ d > lam * tb:   # b.b - |b - A d|^2, the squared error saved
             taps[c] = wi
             bits += tb
     return taps, bits
@@ -151,33 +176,29 @@ def encode(rec, img, step):
     """rec decoded uint8 H x W x 3, img the original. Returns (section bytes, the
     filtered picture); b"" when no channel pays."""
     lam = C_LAM * float(step) * float(step)
-    cl = classes(rec)
+    rec, img = np.ascontiguousarray(rec), np.ascontiguousarray(img)
+    cl = classes(rec).astype(np.uint8)
     H, W = cl.shape
-    mem = members(cl)
     th, tw = -(-H // CTU), -(-W // CTU)
     out = rec.copy()
     chosen = []
     for ch in range(3):
-        x, t = rec[..., ch].astype(np.int64), img[..., ch].astype(np.int64)
-        e0 = (t - x) ** 2
         best = (0.0, None)
         for ci in range(len(CLIPK)):
-            F = feats(x, clip_of(step, ci))
-            taps, bits = _fit_channel(x, t, F, mem, lam)
+            c = clip_of(step, ci)
+            taps, bits = _fit_channel(*_sums(rec, img, cl, ch, c), lam)
             if not taps.any():
                 continue
-            y = _filter(x, F, taps, cl)
-            g = e0 - (t - y) ** 2
-            gs = np.add.reduceat(np.add.reduceat(g, np.arange(0, H, CTU), 0), np.arange(0, W, CTU), 1).astype(np.float64)
+            y, gs = _apply(rec, img, cl, ch, c, taps)
             flags = gs > lam
-            j = gs[flags].sum() - lam * (bits + 2 + th * tw)
+            j = float(gs[flags].sum()) - lam * (bits + 2 + th * tw)
             if j > best[0]:
                 best = (j, (ci, taps, flags, y))
         chosen.append(best[1])
         if best[1] is not None:
             ci, taps, flags, y = best[1]
             on = np.repeat(np.repeat(flags, CTU, 0), CTU, 1)[:H, :W]
-            out[..., ch] = np.where(on, y, x).astype(np.uint8)
+            out[..., ch][on] = y[on]
     if all(c is None for c in chosen):
         return b"", rec
     bw = _BitW()
