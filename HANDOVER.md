@@ -2,7 +2,7 @@
 
 Read this first and only open other files when the task needs them. Update it when a part is finished or a session ends; keep it under 60 lines.
 
-**Last updated:** 23 December 2026, branch `mac-dev` (local, not pushed).
+**Last updated:** 23 December 2026, branch `mac-dev` (pushed to origin).
 
 ## State
 
