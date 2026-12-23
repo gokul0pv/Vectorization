@@ -723,3 +723,33 @@ Not measured: large screenshots, and the Windows PC. `test_encode_auto.py` compa
 **bench.py without CUDA.** `--device auto|cuda|cpu|mps`, `--quick` and `--sq-iters A,B`. MPS has no float64, so with `mps` only the fit runs there. The CUDA path keeps its cache and file names, but was not run after this change (no NVIDIA GPU on the Mac).
 
 **Bug fixed:** a picture with boxes but no repeated shapes could not be saved with `--symbols`, on any device, because an empty symbol layer was written. Such files now leave the layer out (`sq.SQ`).
+
+## Fades: a higher λ where errors do not spread (23 December)
+
+**Test set.** The two weak private shots are not on the Mac, so `tools/make_fades.py` draws eight fade-heavy screens with headless Chrome (`testimgs/fades/`: glossy logos, shaded toolbars, text over gradients, soft shadows). Four chose the settings, four were kept for checking.
+
+**What was wrong.** Lossy GSP picks the cheapest option pixel by pixel with one λ. A wrong colour on a flat pixel is then repeated by its neighbours, so one saving costs many pixels: streaks in gradients, a tint on white. A wrong colour on an edge pixel goes nowhere.
+
+**Kept**, encoder only, no format change:
+
+- λ is multiplied by 3 on fade pixels (1 to 6 levels from the nearer of W and N in the original) and by 6 on edge pixels (`pal.FADE_LAM`, `pal.EDGE_LAM`; `pal_put2`). `fade=1, edge=1` gives the previous files byte for byte (30/30).
+- `hybrid.K_LAM` 0.015 → 0.0075, so a step gives about the same quality as before.
+- If photo tiles win the mask search, an all-flat file at λ/2 and λ/4 is tried too, kept if J is lower and the file is not bigger (`hybrid.PICK_FINER`). Before, some low-quality steps gave files both bigger and worse than a higher-quality step (weather: 8.6 KB at 47.6 dB at step 10, 5.6 KB at 51.3 dB at step 5).
+
+| BD-rate against the previous encoder | Tuning pictures | Held-out pictures |
+|---|---|---|
+| GSP alone (`exp_fade_lam.py`, 6 λ) | −9.3% (8/8) | **−9.8%** (14/17; worst mpl_heatmap +2.5%) |
+
+| GSH1, full search, steps 2.4 / 5 / 10 / 20, every file decoded | |
+|---|---|
+| 8 fade screens | **−5.1%** (8/8, −2.0 to −11.1%) |
+| 6 other screens (ui2, chart, qt_doc, qt_settings, ct_code, web_dashboard) | **−8.1%** (6/6, −2.3 to −12.7%) |
+| 3 photo crops | 11 of 12 files identical |
+
+The twelfth photo file (commons_14, step 2.4) went from 92 to 76 dB at 0.6% fewer bytes. Its BD-rate reads +24%, which is the empty 46 to 92 dB gap being interpolated (see 17 December). Against AVIF, over the quality range all curves share, seven fade screens go from −45% to −53% on average; weather has no shared range. Encoding takes slightly less CPU time on screens.
+
+**The trade.** At equal size, edge pixels lose 2 to 3 dB on hero and toolbar and flat areas gain 2 to 3 dB. In crops the text looks the same and the gradient streaks are gone. Looked at on three pictures only.
+
+**Tried and dropped:** coding a seen colour as a residual when that is cheaper than its index (−3 to +5% with ids kept, much worse without); searching more λ values for the lowest J (J −15%, but +1% BD-rate: it only moves along the curve).
+
+**Not done:** the private screenshots, Kodak, and the README tables were not measured again. `gsimg/ac_native.dll` must be rebuilt on every machine (`pal.py` says so if it is old).

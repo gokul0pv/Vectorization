@@ -14,7 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 dash = np.asarray(Image.open(ROOT / "testimgs" / "real" / "qt_dashboard.png").convert("RGB"))
 ui = np.asarray(Image.open(ROOT / "testimgs" / "ui.png").convert("RGB"))
 photo = np.asarray(Image.open(ROOT / "open_images" / "commons_07.jpg").convert("RGB"))[100:196, 100:230]
-CASES = [("dashboard part", dash[37:290, 301:700], 5.0), ("ui part", ui[:160, :200], 1.6), ("photo", photo, 6.0)]
+CASES = [("dashboard part", dash[37:290, 301:700], 5.0), ("ui part", ui[:160, :200], 1.6), ("photo", photo, 6.0),
+         ("fade part", np.asarray(Image.open(ROOT / "testimgs" / "fades" / "weather.png").convert("RGB"))[:160, 20:340], 14.0)]
 
 
 def plain_auto(img, step):
@@ -27,13 +28,18 @@ def plain_auto(img, step):
         buf, rec = hybrid.encode(img, step, mask=m)
         if best is None or cost(buf, rec) < best[0]:
             best = cost(buf, rec), buf, rec, m
-    m, near = best[3], 0
+    m, near, lam, none = best[3], 0, hybrid.K_LAM * step * step, np.zeros(shape, bool)
+    if m.any():
+        for f in hybrid.PICK_FINER:
+            buf, rec = hybrid.encode(img, step, mask=none, lam=hybrid.K_LAM * step * step * f)
+            if cost(buf, rec) < best[0] and len(buf) <= len(best[1]):
+                best, m, lam = (cost(buf, rec), buf, rec, none), none, hybrid.K_LAM * step * step * f
     if not m.all():
         for k in hybrid.PICK_NEARS:
-            buf, rec = hybrid.encode(img, step, mask=m, near=k)
+            buf, rec = hybrid.encode(img, step, mask=m, near=k, lam=lam)
             if cost(buf, rec) < best[0]:
                 best, near = (cost(buf, rec), buf, rec, m), k
-        buf, rec = hybrid.encode(img, step, mask=m, near=near, bsym=True)
+        buf, rec = hybrid.encode(img, step, mask=m, near=near, bsym=True, lam=lam)
         if cost(buf, rec) < best[0] and len(buf) <= len(best[1]):
             best = cost(buf, rec), buf, rec, m
     return best[1], best[2]

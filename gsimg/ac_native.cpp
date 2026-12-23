@@ -735,6 +735,12 @@ __declspec(dllexport) int64_t pal_put(void* e, int64_t H, int64_t W, uint8_t* rg
     EncIO io{static_cast<Enc*>(e)};
     return gspal::walk(io, H, W, rgb, id, lam, ver, skip, cost, near, rare);
 }
+// pal_put with factors on lam for fade and edge pixels (gspal::walk).
+__declspec(dllexport) int64_t pal_put2(void* e, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double lam, int ver,
+                                         const uint8_t* skip, float* cost, int near, int rare, double fade, double edge) {
+    EncIO io{static_cast<Enc*>(e)};
+    return gspal::walk(io, H, W, rgb, id, lam, ver, skip, cost, near, rare, fade, edge);
+}
 __declspec(dllexport) int64_t pal_get(void* d, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, int ver,
                                         const uint8_t* skip, int near) {
     DecIO io{static_cast<Dec*>(d)};

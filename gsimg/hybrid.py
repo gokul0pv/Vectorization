@@ -27,7 +27,7 @@ MAGIC = b"GSH1"
 HEAD = struct.Struct("<4sHHBB")
 TILE = 16
 REP = 0.5      # photo tile: fewer of its pixels than this repeat W or N exactly
-K_LAM = 0.015  # GSP lambda = K_LAM * step^2 (dashboard: 0.005 -16%, 0.015 -17%, 0.15 +15% at NCOL 64)
+K_LAM = 0.0075 # GSP lambda = K_LAM * step^2, on flat pixels; pal.FADE_LAM / EDGE_LAM times that elsewhere (0.015 before those)
 
 
 def photo_mask(img, tile=TILE, rep=REP):
@@ -112,13 +112,16 @@ C_PICK = 0.12          # encode_auto: J = SSE (RGB, summed) + C_PICK * step^2 * 
 PICK_REPS = (0.5, 0.7)  # masks tried by encode_auto, besides all-photo and none
 PICK_NEARS = (1, 2)     # then, on the best mask, GSP4 snapped new colours with these near
 PICK_BSYM = True        # then GSP6 (blend symbol) with the best near, kept if J is lower
+PICK_FINER = (0.5, 0.25)   # if photo tiles won: no photo tiles with lam times these, kept if J is lower and the file not bigger
 BSYM_NO_GROW = True     # ... and the file is not bigger (a lower J at more bytes left the curve: mpl_heatmap +6%)
 
 
 def encode_auto(img, step=5.0, c=C_PICK, reps=PICK_REPS, nears=PICK_NEARS, bsym=False, workers=1):
     """Tries the masks of PICK_REPS, all tiles to the transform coder and none,
     and keeps the file with the least SSE + c * step^2 * bits; then the same
-    mask with each near of nears (if it has colour-index tiles).
+    mask with each near of nears (if it has colour-index tiles). At a high lam
+    the colour-index coder can break up fades and lose to photo tiles that are
+    worse than its own finer file, so PICK_FINER is tried when photo tiles win.
     The photo part depends only on the mask, so it is coded once per mask.
     workers > 1 codes the parts of the candidates in threads: same bytes, more
     memory (leave it at 1 inside a process pool, and for very large pictures)."""
@@ -133,8 +136,8 @@ def encode_auto(img, step=5.0, c=C_PICK, reps=PICK_REPS, nears=PICK_NEARS, bsym=
         """A function that returns f(*a), computed once: in the pool, or when first asked."""
         return pool.submit(f, *a).result if pool else functools.cache(lambda: f(*a))
 
-    def flat(m, near, sym):
-        return later(_flat_part, img, m, TILE, lam, near, sym)
+    def flat(m, near, sym, f=1):
+        return later(_flat_part, img, m, TILE, lam * f, near, sym)
 
     def finish(m, photo, part):
         buf, rec = _join(img, m, TILE, photo(), part())
@@ -146,14 +149,21 @@ def encode_auto(img, step=5.0, c=C_PICK, reps=PICK_REPS, nears=PICK_NEARS, bsym=
             cand = finish(m, photo, part)
             if best is None or cand[0] < best[0]:
                 best, mask, best_photo = cand, m, photo
+        fine = 1
+        if mask.any():
+            none = np.zeros_like(mask)
+            for f, part in [(f, flat(none, 0, bsym, f)) for f in PICK_FINER]:
+                cand = finish(none, lambda: (b"", None), part)
+                if cand[0] < best[0] and len(cand[1]) <= len(best[1]):
+                    best, mask, best_photo, fine = cand, none, lambda: (b"", None), f
         if not mask.all():
             bk = 0
-            for k, part in [(k, flat(mask, k, bsym)) for k in nears]:
+            for k, part in [(k, flat(mask, k, bsym, fine)) for k in nears]:
                 cand = finish(mask, best_photo, part)
                 if cand[0] < best[0]:
                     best, bk = cand, k
             if PICK_BSYM and not bsym:   # then the blend symbol (GSP6) with the best near
-                cand = finish(mask, best_photo, flat(mask, bk, True))
+                cand = finish(mask, best_photo, flat(mask, bk, True, fine))
                 if cand[0] < best[0] and (not BSYM_NO_GROW or len(cand[1]) <= len(best[1])):
                     best = cand
         return best[1], best[2]

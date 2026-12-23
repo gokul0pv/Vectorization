@@ -113,12 +113,16 @@ int64_t code_signed(Model& M, IO& io, int kind, uint64_t c1, uint64_t c2, int64_
 // rgb: H x W x 3 (encoder: the picture in, the decoded picture out; decoder:
 // output). id: H x W colour ids (output). lam: 0 = lossless (encoder).
 // pcost (optional, H x W, out): bits spent per pixel (encoder, for GSH1's tile choice).
+// fade, edge (encoder, lossy): factors on lam for pixels whose original differs from the
+// nearer of W / N by 1..6 levels, and by more. An error on a flat pixel is copied on by
+// its neighbours, one on an edge is not, so edges can take more. 1, 1: lam everywhere.
 // skip (optional, H x W): pixels not coded here (GSH1 hybrid: coded by the
 // transform coder); they count as outside the picture and keep id -1.
 // Returns the number of colours.
 template <class IO>
 int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double lam, int ver = 1,
-             const uint8_t* skip = nullptr, float* pcost = nullptr, int near = 0, int rare = 0) {
+             const uint8_t* skip = nullptr, float* pcost = nullptr, int near = 0, int rare = 0,
+             double fade = 1, double edge = 1) {
     Track<IO> io{io_in};   // pcost (optional, H x W): bits spent on each pixel
     // ver | 16 (GSP6/GSP7 = GSP2/GSP3 + near byte + blend symbol): after the neighbours,
     // a pixel may take A + alpha/16 (B - A), alpha 1..15, of a pair of the first 4
@@ -140,6 +144,14 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
     }
     std::vector<uint8_t> crs(size_t(H * W), 0);   // 1: this pixel's new colour was snapped
     int last_coarse = 0;
+    const double lam0 = lam;   // lam: this pixel's
+    const bool by_class = !IO::DEC && lam0 > 0 && (fade != 1 || edge != 1);
+    const std::vector<uint8_t> org(rgb, rgb + (by_class ? H * W * 3 : 0));   // rgb turns into the decoded picture
+    auto step_to = [&](int64_t i, int64_t j) {   // largest channel difference in the original
+        int d = 0;
+        for (int k = 0; k < 3; ++k) d = std::max(d, std::abs(int(org[size_t(i * 3 + k)]) - int(org[size_t(j * 3 + k)])));
+        return d;
+    };
     Model M;
     const bool v2 = ver >= 2;   // GSP2+: match model; GSP3: MED prediction of new colours
     const int SEEN = v2 ? 7 : 6, NEW = v2 ? 8 : 7, OUT = v2 ? 9 : 8, HB = v2 ? 10 : 9;   // "how" codes
@@ -439,6 +451,10 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
                         }
                         if (cb.bits < co.bits) { want = BL; want_bm = bm; }
                     }
+                }
+                if (by_class) {
+                    const int d = std::min(x > 0 ? step_to(i, i - 1) : 999, y > 0 ? step_to(i, i - W) : 999);
+                    lam = lam0 * (d == 0 ? 1.0 : d <= 6 ? fade : edge);
                 }
                 if (lam > 0) {   // rate-distortion choice among the options
                     double best = 1e300;
