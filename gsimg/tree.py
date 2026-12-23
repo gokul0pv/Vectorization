@@ -93,6 +93,14 @@ def _med_dc(q, bw):
     return q
 
 
+def _rank(key):
+    """How many earlier elements have the same key (uint16: numpy sorts those by radix)."""
+    n = np.bincount(key)
+    r = np.empty(len(key), np.int64)
+    r[np.argsort(key, kind="stable")] = np.arange(len(key)) - np.repeat(np.cumsum(n) - n, n)
+    return r
+
+
 def _est_bits(q, n, bw, dcpred):
     """Ideal adaptive code length per block (estimate for the partition choice)."""
     if dcpred:
@@ -108,16 +116,8 @@ def _est_bits(q, n, bw, dcpred):
     nzb = np.minimum(np.cumsum(m != 0, 1) - (m != 0), 2)
     ctx = ((np.broadcast_to(band, m.shape) * 3 + nzb) * 3 + np.minimum(left + up, 2)).ravel()
     sym = np.minimum(m, 15).ravel()
-    out = np.empty(len(sym))
-    for c in np.unique(ctx):
-        i = np.flatnonzero(ctx == c)
-        s = sym[i]
-        order = np.argsort(s, kind="stable")
-        ss = s[order]
-        first = np.r_[0, np.flatnonzero(np.diff(ss)) + 1]
-        seen = np.empty(len(s))
-        seen[order] = np.arange(len(s)) - np.repeat(first, np.diff(np.r_[first, len(s)]))
-        out[i] = -np.log2((1 + INC * seen) / (16 + INC * np.arange(len(s))))
+    seen = _rank((ctx * 16 + sym).astype(np.uint16))   # same context and symbol so far
+    out = -np.log2((1 + INC * seen) / (16 + INC * _rank(ctx.astype(np.uint16))))
     b = out.reshape(m.shape)
     esc = np.maximum(m - 15, 0)
     b += np.where(m >= 15, 2 * np.floor(np.log2(esc + 1)) + 1, 0) + (m > 0)
@@ -126,22 +126,34 @@ def _est_bits(q, n, bw, dcpred):
 
 def choose(res, steps, deadzone, dcpred, sizes=SIZES):
     """Partition: int32 map of leaf sizes per cell (cell = the smallest size)."""
+    return choose_each(res, steps, deadzone, (dcpred,), sizes)[0]
+
+
+def choose_each(res, steps, deadzone, dcpreds, sizes=SIZES):
+    """choose for each of dcpreds; the transforms are shared."""
     H, W = res.shape[1:]
-    J = {}
+    Js = [{} for _ in dcpreds]
     for n in sizes:
-        j = 0.0
+        js = [0.0] * len(dcpreds)
         for ch in range(3):
             c = blocks(res[ch], n)
             s = steps[ch]
             q = np.sign(c) * np.floor(np.abs(c) / s + 0.5 - deadzone)
             e = ((c - q * s) ** 2).sum(1)
-            j = j + e + LAM_SPLIT * s * s * _est_bits(q.astype(np.int64), n, W // n, dcpred)
-        J[n] = j.reshape(H // n, W // n)
+            q = q.astype(np.int64)
+            for i, dc in enumerate(dcpreds):
+                js[i] = js[i] + e + LAM_SPLIT * s * s * _est_bits(q, n, W // n, dc)
+        for J, j in zip(Js, js):
+            J[n] = j.reshape(H // n, W // n)
+    return [_partition(J, steps, sizes) for J in Js]
+
+
+def _partition(J, steps, sizes):
     flag = LAM_SPLIT * steps[0] ** 2
     four = lambda a: a.reshape(a.shape[0] // 2, 2, a.shape[1] // 2, 2).sum((1, 3))
     cs = sizes[0]
-    size = np.full((H // cs, W // cs), cs, np.int32)
     best = J[cs]
+    size = np.full(best.shape, cs, np.int32)
     for n in sizes[1:]:   # bottom up: one n x n leaf or its four best quarters
         js = four(best) + flag
         use = J[n] + flag <= js

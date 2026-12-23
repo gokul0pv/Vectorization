@@ -1,0 +1,1 @@
+Read `HANDOVER.md` first: it holds the current state, next steps and test commands. Don't read the whole repository or all of `docs/FOLLOWUP.md`; open only what the task needs. Update `HANDOVER.md` when a part is finished or the session is about to end.

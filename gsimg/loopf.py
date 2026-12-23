@@ -51,10 +51,11 @@ def clip_of(step, ci):
 
 
 def feats(x, c):
-    """x int64 H x W -> H x W x 12 clipped symmetric differences."""
+    """x (0..255) H x W -> int16 H x W x 12 clipped symmetric differences (at most +-510)."""
     H, W = x.shape
+    x = x.astype(np.int16)
     p = _pad(x, 3)
-    f = np.empty((H, W, NT), np.int64)
+    f = np.empty((H, W, NT), np.int16)
     for j, (dy, dx) in enumerate(OFFS):
         a = p[3 + dy:3 + dy + H, 3 + dx:3 + dx + W] - x
         b = p[3 - dy:3 - dy + H, 3 - dx:3 - dx + W] - x
@@ -64,7 +65,7 @@ def feats(x, c):
 
 def _filter(x, F, taps, cl):
     """x + ((F . taps[cl] + 64) >> 7) clipped to 0..255; taps NC x 12 (0 rows = off)."""
-    d = np.einsum("hwj,hwj->hw", F, taps[cl])
+    d = np.einsum("hwj,hwj->hw", F, taps.astype(np.int32)[cl])   # at most 12 * 510 * 2047: fits int32
     return np.clip(x + ((d + (1 << (QS - 1))) >> QS), 0, 255)
 
 
@@ -161,8 +162,7 @@ def encode(rec, img, step):
                 continue
             y = _filter(x, F, taps, cl)
             g = e0 - (t - y) ** 2
-            gs = np.zeros((th, tw))
-            np.add.at(gs, (np.arange(H)[:, None] // CTU, np.arange(W)[None, :] // CTU), g)
+            gs = np.add.reduceat(np.add.reduceat(g, np.arange(0, H, CTU), 0), np.arange(0, W, CTU), 1).astype(np.float64)
             flags = gs > lam
             j = gs[flags].sum() - lam * (bits + 2 + th * tw)
             if j > best[0]:

@@ -122,7 +122,7 @@ class SQ(torch.nn.Module):
         self.H, self.W, self.R, self.k = m.H, m.W, m.R, float(np.float32(k))
         P = torch.nn.Parameter
         self.beta = bool(getattr(m, "beta", False))
-        self.sym = hasattr(m, "pxy")
+        self.sym = hasattr(m, "pxy") and len(m.pxy) > 0   # boxes alone: no symbol layer in the file
         assert not (self.sym and self.beta), "symbol layer is Gaussian-only for now"
         self.nf = m.xy.shape[0]
         self.has_boxes = bool(getattr(m, "has_boxes", False))

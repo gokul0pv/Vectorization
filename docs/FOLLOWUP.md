@@ -700,3 +700,26 @@ The photo "+" is the 91–98 dB near-lossless point only (it gets smaller by 0.0
 
   The poster commons_14 gains most (−5.0%; vs AVIF −0.3% → −6.6%). AVIF here is Pillow's default speed 6.
 - **Cost:** encoding about 2.2× as long (the Python fit tries 4 clips per channel); decoding adds one 7×7 pass.
+
+## Faster GSH1 encoding, and a benchmark without CUDA (23 December)
+
+**GSH1 encoder.** Same files, less work (`hybrid.encode_auto`):
+
+- The photo part depends only on the tile mask, but it was coded again for each near value and for the blend symbol. It is now coded once per mask (6 codings became 3 on qt_dashboard).
+- The two DC modes share their transforms (`tree.choose_each`), and the partition's bit estimate ranks symbols with a 16-bit radix sort in place of one sort per context.
+- The loop filter's features are int16, and area sums use `reduceat` in place of `np.add.at`.
+- `workers=N` codes the candidates in threads. The default stays 1, because the experiments already run one process per core. `pal.py` kept its tile mask in a module global, which was not safe with threads; it is now local.
+
+**26/26 outputs identical** to the previous encoder: the 18 test screenshots at step 5, and 4 open-picture crops at steps 1.2 and 14. Seconds per picture at step 5 (Apple M2, best of 2, other programs running):
+
+| Picture | Before | 1 thread | 4 threads |
+|---|---|---|---|
+| qt_code | 5.3 | 4.4 | **2.4** |
+| qt_dashboard (18% photo tiles) | 14.6 | 7.0 | **3.1** |
+| web_article | 7.6 | 6.3 | **3.0** |
+
+Not measured: large screenshots, and the Windows PC. `test_encode_auto.py` compares the search with a plain loop that codes every candidate from scratch.
+
+**bench.py without CUDA.** `--device auto|cuda|cpu|mps`, `--quick` and `--sq-iters A,B`. MPS has no float64, so with `mps` only the fit runs there. The CUDA path keeps its cache and file names, but was not run after this change (no NVIDIA GPU on the Mac).
+
+**Bug fixed:** a picture with boxes but no repeated shapes could not be saved with `--symbols`, on any device, because an empty symbol layer was written. Such files now leave the layer out (`sq.SQ`).

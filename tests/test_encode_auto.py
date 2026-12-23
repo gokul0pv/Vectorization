@@ -1,0 +1,110 @@
+"""hybrid.encode_auto must give the same bytes however fast it runs: against a
+plain loop over hybrid.encode (every candidate coded from scratch), with
+threads, and its helpers against simple reference versions.
+usage: python tests/test_encode_auto.py"""
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+import _root  # noqa: F401  (repo root, tools/, experiments/ on sys.path)
+from gsimg import hybrid, loopf, resid, tree
+
+ROOT = Path(__file__).resolve().parents[1]
+dash = np.asarray(Image.open(ROOT / "testimgs" / "real" / "qt_dashboard.png").convert("RGB"))
+ui = np.asarray(Image.open(ROOT / "testimgs" / "ui.png").convert("RGB"))
+photo = np.asarray(Image.open(ROOT / "open_images" / "commons_07.jpg").convert("RGB"))[100:196, 100:230]
+CASES = [("dashboard part", dash[37:290, 301:700], 5.0), ("ui part", ui[:160, :200], 1.6), ("photo", photo, 6.0)]
+
+
+def plain_auto(img, step):
+    """encode_auto's search, each candidate coded from scratch."""
+    H, W, _ = img.shape
+    shape = -(-H // hybrid.TILE), -(-W // hybrid.TILE)
+    cost = lambda buf, rec: ((rec.astype(np.float64) - img) ** 2).sum() + hybrid.C_PICK * step * step * 8 * len(buf)
+    best = None
+    for m in [hybrid.photo_mask(img, rep=r) for r in hybrid.PICK_REPS] + [np.ones(shape, bool), np.zeros(shape, bool)]:
+        buf, rec = hybrid.encode(img, step, mask=m)
+        if best is None or cost(buf, rec) < best[0]:
+            best = cost(buf, rec), buf, rec, m
+    m, near = best[3], 0
+    if not m.all():
+        for k in hybrid.PICK_NEARS:
+            buf, rec = hybrid.encode(img, step, mask=m, near=k)
+            if cost(buf, rec) < best[0]:
+                best, near = (cost(buf, rec), buf, rec, m), k
+        buf, rec = hybrid.encode(img, step, mask=m, near=near, bsym=True)
+        if cost(buf, rec) < best[0] and len(buf) <= len(best[1]):
+            best = cost(buf, rec), buf, rec, m
+    return best[1], best[2]
+
+
+def test_same_bytes_as_plain_search():
+    for name, img, step in CASES:
+        want, got = plain_auto(img, step), hybrid.encode_auto(img, step)
+        assert got[0] == want[0] and np.array_equal(got[1], want[1]), name
+
+
+def test_photo_part_coded_once_per_mask():
+    seen, real = [], resid.encode
+
+    def spy(img, *a, **k):
+        seen.append(np.asarray(img).tobytes())
+        return real(img, *a, **k)
+
+    resid.encode = spy
+    try:
+        hybrid.encode_auto(CASES[0][1], 5.0)
+    finally:
+        resid.encode = real
+    assert len(seen) == len(set(seen)), f"{len(seen)} photo codings of {len(set(seen))} different pictures"
+
+
+def test_threads_give_same_bytes():
+    for name, img, step in CASES:
+        one, four = hybrid.encode_auto(img, step), hybrid.encode_auto(img, step, workers=4)
+        assert one[0] == four[0] and np.array_equal(one[1], four[1]), name
+
+
+def test_est_bits_is_the_adaptive_code_length():
+    rng = np.random.default_rng(0)
+    for n, bw in ((4, 8), (8, 4), (16, 2)):
+        q = np.round(rng.laplace(0, 1.5, (bw * 6, n * n))).astype(np.int64)
+        q[3, 0], q[5, 1] = 40, -200   # escapes
+        for dc in (False, True):
+            m = np.abs(tree._med_dc(q, bw) if dc else q)
+            band, seen, total = tree.T[n][3], {}, {}
+            want = np.zeros(len(m))
+            for b in range(len(m)):
+                nz = 0
+                for i in range(n * n):
+                    v = int(m[b, i])
+                    lu = (int(m[b - 1, i]) if b % bw else 0) + (int(m[b - bw, i]) if b >= bw else 0)
+                    c, s = (int(band[i]), min(nz, 2), min(lu, 2)), min(v, 15)
+                    want[b] -= np.log2((1 + tree.INC * seen.get((c, s), 0)) / (16 + tree.INC * total.get(c, 0)))
+                    seen[c, s], total[c] = seen.get((c, s), 0) + 1, total.get(c, 0) + 1
+                    want[b] += (2 * np.floor(np.log2(v - 14)) + 1 if v >= 15 else 0) + (v > 0)
+                    nz += v > 0
+            assert np.allclose(tree._est_bits(q, n, bw, dc), want, rtol=1e-12, atol=0), (n, dc)
+
+
+def test_loop_filter_round_trip_on_partial_areas():
+    rng = np.random.default_rng(1)
+    img = photo[:70, :129]   # not a multiple of the 64-pixel areas
+    rec = np.clip(img + rng.integers(-9, 10, img.shape), 0, 255).astype(np.uint8)
+    sec, out = loopf.encode(rec, img, 6.0)
+    assert sec and np.array_equal(loopf.decode(sec, rec, 6.0), out)
+    assert ((out.astype(int) - img) ** 2).sum() < ((rec.astype(int) - img) ** 2).sum()
+
+
+if __name__ == "__main__":
+    failed = 0
+    for name, f in list(globals().items()):
+        if name.startswith("test_"):
+            try:
+                f()
+                print("ok  ", name, flush=True)
+            except Exception as e:
+                failed += 1
+                print("FAIL", name, type(e).__name__, e, flush=True)
+    raise SystemExit(f"{failed} failed" if failed else print("encode_auto ok"))

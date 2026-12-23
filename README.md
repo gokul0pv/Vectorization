@@ -247,7 +247,7 @@ GSP also stores screenshots **exactly**. On the 14 real-renderer screenshots it 
 | `tools/make_tests.py`, `tools/make_screens.py` | Screenshot test pictures (drawn and real-renderer) |
 | `tools/get_kodak.sh`, `tools/get_open_images.py` | Download the Kodak set and the open test pictures |
 | `experiments/exp_auto.py`, `exp_gsp.py`, `exp_gsp_real.py`, `exp_shots.py` | The GSH1 and GSP benchmarks behind the charts above |
-| `tests/` | `test_gsp.py`, `test_gsr2.py`, `test_ac_native.py` |
+| `tests/` | `test_gsp.py`, `test_gsr2.py`, `test_ac_native.py`, `test_encode_auto.py`, `test_bench.py` |
 | `docs/TECHNICAL.md` | File formats, commands, everything tried |
 | `docs/FOLLOWUP.md` | Dated lab notes from 30 November on |
 | `docs/RESEARCH.md` | Research map: papers, books and open source, 1980 to 2026 |
@@ -269,6 +269,8 @@ g++ -O3 -march=native -std=c++17 native/cpp/gsq_view.cpp -o native/cpp/gsq_view.
 # tests: Python and C++ decoders give exactly the encoder's picture
 python tests/test_gsp.py
 python tests/test_gsr2.py
+python tests/test_encode_auto.py
+python tests/test_bench.py
 
 # one encoder for any picture: GSH1 vs AVIF over a quality range
 python experiments/exp_auto.py
@@ -276,6 +278,7 @@ python experiments/exp_auto.py
 # shape files: fit + benchmark
 python tools/bench.py my_image.png --n 4000,8000 --lam 0.2,0.8 --tag test
 python tools/bench.py my_screenshot.png --n 1000,2000 --lam 0.02,0.05 --symbols --tag test
+python tools/bench.py my_image.png --quick --n 500 --lam 0.2   # does it run here? (no GPU needed)
 
 # decode any file (no Python, no GPU)
 native/cpp/gsq_view.exe out/my_image_8000_sq_0.8.gsq picture.png --scale 4 --csv blobs.csv
@@ -284,7 +287,7 @@ native/cpp/gsq_view.exe out/my_image_8000_sq_0.8.gsq picture.png --scale 4 --csv
 python tools/make_readme_figs.py
 ```
 
-Build commands for the Rust and CUDA parts are in [docs/TECHNICAL.md](docs/TECHNICAL.md).
+Build commands for the Rust and CUDA parts are in [docs/TECHNICAL.md](docs/TECHNICAL.md). For a Mac (build commands, what runs without CUDA), see [docs/MAC_DEVELOPMENT_PLAN.md](docs/MAC_DEVELOPMENT_PLAN.md).
 
 ## Further reading
 

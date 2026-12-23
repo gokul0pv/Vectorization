@@ -190,8 +190,8 @@ def encode(img, gsq=b"", step=4.0, chroma=1.15):
     if TREE:
         best = None
         cs = 4 if (SMALL and AMODE == 3) else 8
-        for dc in ((False, True) if DCPRED else (False,)):
-            size = tree.choose(res, steps, DEADZONE, dc, tree.SIZES4 if cs == 4 else tree.SIZES)
+        dcs = (False, True) if DCPRED else (False,)
+        for dc, size in zip(dcs, tree.choose_each(res, steps, DEADZONE, dcs, tree.SIZES4 if cs == 4 else tree.SIZES)):
             lv = tree.leaves(size, cs)
             enc = ac.Encoder()
             rdo = RDO_MIX if (AMODE == 3 and RDO is not None) else RDO
