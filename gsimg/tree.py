@@ -38,11 +38,13 @@ if ac.NATIVE:
                          ("rc9_get", [_v, _i, _i, _v, _v, _v, _v, _l, _l, _v, _v]),
                          ("rc9_put_rdo", [_v, _i, _i, _v, _v, _v, _v, _v, _l, _l, _v, _v, _d]),
                          ("rcB_part_put", [_v, _v, _l, _l, _i]), ("rcB_part_get", [_v, _v, _l, _l, _i]),
+                         ("est_bits", [_v, _l, _l, _l, _v, _d, _v]),
                          ("rcB_get", [_v, _i, _i, _v, _v, _v, _v, _l, _l, _v, _v, _i]),
-                         ("rcB_put_rdo", [_v, _i, _i, _v, _v, _v, _v, _v, _l, _l, _v, _v, _d, _i])):
+                         ("rcB_put_rdo2", [_v, _i, _i, _v, _v, _v, _v, _v, _l, _l, _v, _v, _d, _i, _v, _v, _d])):
         _fn = getattr(ac._lib, _name)
         _fn.restype = None
         _fn.argtypes = _args
+    ac._lib.rcB_put_rdo2.restype = _i
 
 
 def _tables(n):
@@ -93,34 +95,14 @@ def _med_dc(q, bw):
     return q
 
 
-def _rank(key):
-    """How many earlier elements have the same key (uint16: numpy sorts those by radix)."""
-    n = np.bincount(key)
-    r = np.empty(len(key), np.int64)
-    r[np.argsort(key, kind="stable")] = np.arange(len(key)) - np.repeat(np.cumsum(n) - n, n)
-    return r
-
-
 def _est_bits(q, n, bw, dcpred):
-    """Ideal adaptive code length per block (estimate for the partition choice)."""
+    """Ideal adaptive code length per block (estimate for the partition choice;
+    native: ac_native.cpp est_bits)."""
     if dcpred:
         q = _med_dc(q, bw)
-    band = T[n][3]
-    m = np.abs(q)
-    nb = len(m)
-    idx = np.arange(nb)
-    left = np.zeros_like(m)
-    up = np.zeros_like(m)
-    left[idx % bw > 0] = m[idx[idx % bw > 0] - 1]
-    up[bw:] = m[:-bw]
-    nzb = np.minimum(np.cumsum(m != 0, 1) - (m != 0), 2)
-    ctx = ((np.broadcast_to(band, m.shape) * 3 + nzb) * 3 + np.minimum(left + up, 2)).ravel()
-    sym = np.minimum(m, 15).ravel()
-    seen = _rank((ctx * 16 + sym).astype(np.uint16))   # same context and symbol so far
-    out = -np.log2((1 + INC * seen) / (16 + INC * _rank(ctx.astype(np.uint16))))
-    b = out.reshape(m.shape)
-    esc = np.maximum(m - 15, 0)
-    b += np.where(m >= 15, 2 * np.floor(np.log2(esc + 1)) + 1, 0) + (m > 0)
+    q, band = np.ascontiguousarray(q, np.int64), T[n][3].astype(np.int64)
+    b = np.empty(q.shape)
+    ac._lib.est_bits(q.ctypes.data, len(q), n * n, bw, band.ctypes.data, INC, b.ctypes.data)
     return b.sum(1)
 
 
@@ -216,12 +198,14 @@ def edge_masks(lv, H, W, cs=8):
     return v, h
 
 
-def put(enc, coefs, steps, size, act, dcpred, rdo, deadzone, amode=0, cs=8):
+def put(enc, coefs, steps, size, act, dcpred, rdo, deadzone, amode=0, cs=8, stop=None):
     """coefs: 3 flat coding-order arrays. Codes partition + channels; returns levels.
     amode 0: activity from act (the base); 1: causal, from the left/upper leaves'
     coefficients; 2: as 1, chroma also uses the luma of the same cells (GSR7/8);
-    3: as 2 with the mixing coder (GSR9/GSRA)."""
+    3: as 2 with the mixing coder (GSR9/GSRA).
+    stop (cs 4 only): as in pal.encode, by the bytes alone; None if it was stopped."""
     bh, bw = size.shape
+    limit, own, k = stop or (None, None, 0.0)
     if cs != 8:   # GSRB / GSRC
         assert amode == 3 and rdo is not None
         ac._lib.rcB_part_put(enc.h, size.ctypes.data, bh, bw, cs)
@@ -230,10 +214,13 @@ def put(enc, coefs, steps, size, act, dcpred, rdo, deadzone, amode=0, cs=8):
             x = np.ascontiguousarray(coefs[ch] / steps[ch])
             q = np.zeros(len(x), np.int64)
             mag = np.zeros(bh * bw, np.int32)
-            ac._lib.rcB_put_rdo(enc.h, int(dcpred), ch, x.ctypes.data, q.ctypes.data,
-                                qs[0].ctypes.data if ch > 0 else None, qs[1].ctypes.data if ch == 2 else None,
-                                size.ctypes.data, bh, bw, mag.ctypes.data, mags[0].ctypes.data if ch > 0 else None,
-                                float(rdo), cs)
+            done = ac._lib.rcB_put_rdo2(enc.h, int(dcpred), ch, x.ctypes.data, q.ctypes.data,
+                                       qs[0].ctypes.data if ch > 0 else None, qs[1].ctypes.data if ch == 2 else None,
+                                       size.ctypes.data, bh, bw, mag.ctypes.data, mags[0].ctypes.data if ch > 0 else None,
+                                       float(rdo), cs, None if stop is None else limit.ctypes.data,
+                                       None if stop is None else own.ctypes.data, float(k))
+            if not done:
+                return None
             qs.append(q)
             mags.append(mag)
         return qs

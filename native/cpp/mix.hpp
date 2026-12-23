@@ -62,6 +62,7 @@ struct Tabs {
 inline const Tabs& tabs() { static const Tabs t; return t; }
 
 constexpr int NIN = 9;          // magnitude inputs (signs use the first 6)
+constexpr int LANES = 12;       // the inputs and the bias (at NIN), padded so that loops over them vectorise
 constexpr int LIMIT = 127;      // counter adaptation: rate 1 / (n + 1.5), n up to LIMIT
 constexpr int LR = 25;          // mixer learning rate (w += err12 * st * LR >> 16)
 constexpr int W0 = 13107;       // initial weight 0.2 (16.16)
@@ -76,10 +77,11 @@ inline int apm_of(int mix) { return mix < MIX4 ? mix : mix - MIX4 + 288; }
 
 struct Model {
     std::vector<uint32_t> t;    // counter: p16 (probability of 1) | n << 16
-    std::vector<std::array<int32_t, NIN + 1>> w;
+    std::vector<std::array<int32_t, LANES>> w;
     std::vector<uint16_t> apm;  // NAPM x 33
     Model() { reset(); }
     void reset() {
+        has_first = false;
         t.assign(size_t(1) << TBITS, 32768u);
         w.assign(NMIX, {});
         for (auto& x : w) x.fill(W0);
@@ -93,9 +95,11 @@ struct Model {
     // One binary prediction; state kept for update().
     struct Pred {
         uint32_t* c[NIN];
-        int st[NIN + 1];
+        int32_t st[LANES];   // 0 for inputs not used, so they add nothing and their weights stay
         int nin, mix, mix2, dot1, dot2, pm, ai, aw, p1;   // p1: 12-bit probability of a 1 (1..4095)
     };
+    Pred first;                // level_costs' prediction of "a > 0", valid until the next update
+    bool has_first = false;
     static int clampd(int64_t d) { return int(std::min<int64_t>(std::max<int64_t>(d, -2047), 2047)); }
     void predict(Pred& P, const uint64_t* ctx, int nin, int mix, int actx, int mix2 = -1) {
         const Tabs& T = tabs();
@@ -107,11 +111,12 @@ struct Model {
             const int p12 = std::min(std::max(int(*P.c[i] & 0xffff) >> 4, 1), 4095);
             P.st[i] = T.st[p12];
         }
-        P.st[nin] = BIAS;
+        for (int i = nin; i < LANES; ++i) P.st[i] = 0;
+        P.st[NIN] = BIAS;
         auto dotw = [&](int m) {
             const auto& ww = w[size_t(m)];
-            int64_t d = int64_t(ww[size_t(NIN)]) * BIAS;
-            for (int i = 0; i < nin; ++i) d += int64_t(ww[size_t(i)]) * P.st[i];
+            int64_t d = 0;
+            for (int i = 0; i < LANES; ++i) d += int64_t(ww[size_t(i)]) * P.st[i];
             return d >> 16;
         };
         const int64_t d1 = dotw(mix);
@@ -135,16 +140,16 @@ struct Model {
         }
     }
     void update(const Pred& P, int y) {
+        has_first = false;
         const Tabs& T = tabs();
         auto train = [&](int m, int dot) {
             const int err = (y << 12) - squash(dot);
             auto& ww = w[size_t(m)];
-            auto upd = [&](int32_t& x, int st) {
-                const int64_t v = int64_t(x) + ((int64_t(err) * st * LR) >> 16);
-                x = int32_t(std::min<int64_t>(std::max<int64_t>(v, -(int64_t(1) << 24)), int64_t(1) << 24));
-            };
-            for (int i = 0; i < P.nin; ++i) upd(ww[size_t(i)], P.st[i]);
-            upd(ww[size_t(NIN)], BIAS);
+            const int32_t g = err * LR;   // |g * st| < 4096 * 25 * 2048 < 2^31
+            for (int i = 0; i < LANES; ++i) {
+                const int32_t v = ww[size_t(i)] + ((g * P.st[i]) >> 16);
+                ww[size_t(i)] = std::min(std::max(v, -(1 << 24)), 1 << 24);
+            }
         };
         train(P.mix, P.dot1);
         if (P.mix2 >= 0) train(P.mix2, P.dot2);
@@ -219,7 +224,8 @@ inline const std::vector<double>& cost_tab() {
 }
 
 // Estimated bits of magnitude r and of r - 1 (with sign) under the current
-// model state (no update); for rate-distortion quantisation.
+// model state (no update); for rate-distortion quantisation. Keeps the
+// prediction of "a > 0" for code_level, which comes next for the same f.
 inline void level_costs(Model& M, const Feat& f, int64_t r, bool neg, double& cr, double& cr1) {
     const auto& L = cost_tab();
     uint64_t ctx[NIN];
@@ -231,6 +237,7 @@ inline void level_costs(Model& M, const Feat& f, int64_t r, bool neg, double& cr
     for (int j = 0; j <= top; ++j) {
         mag_ctx(f, j, ctx, mix, mix2);
         M.predict(P, ctx, NIN, mix, apm_of(mix), mix2);
+        if (j == 0) { M.first = P; M.has_first = true; }
         const double one = L[size_t(P.p1)], zero = L[size_t(4096 - P.p1)];
         if (j == r - 1) cr1 = pre + zero;
         if (j == r) cr = pre + zero;
@@ -262,8 +269,12 @@ int64_t code_level(Model& M, IO& io, const Feat& f, int64_t v) {
     const int64_t a_in = iabs(v);
     int64_t a = 0;
     for (int j = 0; j < 15; ++j) {
-        mag_ctx(f, j, ctx, mix, mix2);
-        M.predict(P, ctx, NIN, mix, apm_of(mix), mix2);
+        if (j == 0 && M.has_first) {
+            P = M.first;
+        } else {
+            mag_ctx(f, j, ctx, mix, mix2);
+            M.predict(P, ctx, NIN, mix, apm_of(mix), mix2);
+        }
         const int y = io.bit(P.p1, IO::DEC ? 0 : int(a_in > j));
         M.update(P, y);
         if (!y) break;
@@ -357,14 +368,29 @@ void part_walk(IO& io, int32_t* sizes, int64_t bh, int64_t bw, int cs) {
         for (int64_t ax = 0; ax < bw; ax += a) node(node, ay, ax, 32, 0);
 }
 
+// Encoder: give up once the score so far passes *limit (GSH1's search has a better file).
+// Score: *own (what the rest of the file costs) + squared error + k * bytes; it only grows,
+// so a part that is stopped could not have won. limit and own may change during the call.
+struct Stop {
+    const volatile double* limit;
+    const volatile double* own;
+    double k;
+    const std::vector<uint8_t>* out;   // the coder's bytes so far
+    bool passed(int64_t sse = 0) const {
+        return *own + double(sse) + k * double(out->size()) > *limit * (1 + 1e-9);
+    }
+};
+
 // One channel, leaf by leaf in the GSR5..GSR8 order (gsimg/tree.leaves).
 // q: this channel's levels in coding order (read by the encoder, written by
 // both); qy / qco: the luma / Co levels (nullptr for luma / for Co). mag
 // (out): per-cell AC magnitude; lmag: luma's (chroma only).
 // LevelFn(Feat, idx, offset) -> the level to code (encoder; ignored by the decoder).
+// stop (encoder, optional): see Stop; checked once per row of 32x32 areas, by the bytes
+// alone. Returns false if stopped.
 template <class IO, class LevelFn>
-void walk(Model& M, IO& io, int dcpred, int ch, int64_t* q, const int64_t* qy, const int64_t* qco, const int32_t* sizes,
-          int64_t bh, int64_t bw, int32_t* mag, const int32_t* lmag, LevelFn level, int cs = 8) {
+bool walk(Model& M, IO& io, int dcpred, int ch, int64_t* q, const int64_t* qy, const int64_t* qco, const int32_t* sizes,
+          int64_t bh, int64_t bw, int32_t* mag, const int32_t* lmag, LevelFn level, int cs = 8, const Stop* stop = nullptr) {
     M.reset();
     const size_t nc = size_t(bh * bw);
     std::vector<int64_t> start(nc, 0), map32(nc, 0), dres(nc, 0);
@@ -487,7 +513,10 @@ void walk(Model& M, IO& io, int dcpred, int ch, int64_t* q, const int64_t* qy, c
         for (int qd = 0; qd < 4; ++qd) self(self, y + (qd / 2) * h, x + (qd % 2) * h, n / 2);
     };
     const int64_t a = 32 / cs;
-    for (int64_t ay = 0; ay < bh; ay += a)
+    for (int64_t ay = 0; ay < bh; ay += a) {
+        if (stop && stop->passed()) return false;
         for (int64_t ax = 0; ax < bw; ax += a) node(node, ay, ax, 32);
+    }
+    return true;
 }
 }  // namespace gsmix

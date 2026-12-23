@@ -8,7 +8,7 @@ import numpy as np
 from PIL import Image
 
 import _root  # noqa: F401  (repo root, tools/, experiments/ on sys.path)
-from gsimg import hybrid, loopf, resid, tree
+from gsimg import hybrid, loopf, pal, resid, tree
 
 ROOT = Path(__file__).resolve().parents[1]
 dash = np.asarray(Image.open(ROOT / "testimgs" / "real" / "qt_dashboard.png").convert("RGB"))
@@ -64,6 +64,92 @@ def test_photo_part_coded_once_per_mask():
     finally:
         resid.encode = real
     assert len(seen) == len(set(seen)), f"{len(seen)} photo codings of {len(set(seen))} different pictures"
+
+
+def test_hopeless_flat_part_is_stopped_early():
+    """A photo coded as colour indexes loses to photo tiles after a few rows."""
+    got, real = [], pal.encode
+
+    def spy(img, *a, **k):
+        got.append(real(img, *a, **k))
+        return got[-1]
+
+    pal.encode = spy
+    try:
+        hybrid.encode_auto(photo, 6.0)
+    finally:
+        pal.encode = real
+    assert any(g is None for g in got), "every flat part was coded to its end"
+
+
+def test_stop_only_when_the_score_is_passed():
+    img = dash[37:137, 301:460]
+    k = 24.0
+    buf, rec = pal.encode(img, 0.2)
+    score = float(((rec.astype(np.float64) - img) ** 2).sum()) + k * len(buf)
+    for own in (0.0, 1000.0):
+        same = pal.encode(img, 0.2, stop=(np.array([score + own]), np.array([own]), k))
+        assert same is not None and same[0] == buf and np.array_equal(same[1], rec)
+        assert pal.encode(img, 0.2, stop=(np.array([score / 2 + own]), np.array([own]), k)) is None
+
+
+def test_photo_part_stops_only_when_its_bytes_pass():
+    k = 24.0
+    buf, rec = resid.encode(photo, b"", 6.0)
+    same = resid.encode(photo, b"", 6.0, stop=(np.array([k * len(buf)]), np.zeros(1), k))
+    assert same[0] == buf and np.array_equal(same[1], rec)
+    for limit, own in ((k * len(buf) / 2, 0.0), (k * len(buf), k * len(buf) / 2)):
+        assert resid.encode(photo, b"", 6.0, stop=(np.array([limit]), np.array([own]), k)) is None
+
+
+def test_early_stops_do_not_change_the_file():
+    """The search with every part coded to its end must pick the same file."""
+    stopped, real = [0, 0], (pal.encode, resid.encode)
+    for name, img, step in CASES:
+        want = hybrid.encode_auto(img, step)
+
+        def count(j):
+            def f(*a, **k):
+                r = real[j](*a, **k)
+                stopped[j] += r is None
+                return r
+            return f
+
+        def full(j):
+            return lambda *a, **k: real[j](*a, **{**k, "stop": None})
+
+        try:
+            pal.encode, resid.encode = count(0), count(1)
+            hybrid.encode_auto(img, step)
+            pal.encode, resid.encode = full(0), full(1)
+            got = hybrid.encode_auto(img, step)
+        finally:
+            pal.encode, resid.encode = real
+        assert got[0] == want[0] and np.array_equal(got[1], want[1]), (name, step)
+    assert min(stopped) > 0, f"nothing was stopped (flat, photo): {stopped}"
+
+
+def test_fit_gain_from_sums_is_the_error_it_saves():
+    """loopf's fit works on sums of products; the taps must be those of the plain fit."""
+    rng = np.random.default_rng(2)
+    x = photo[..., 1].astype(np.int64)
+    t = np.clip(x + rng.integers(-6, 7, x.shape), 0, 255)
+    cl = loopf.classes(photo)
+    for c in (6, 255):
+        F = loopf.feats(x, c)
+        for lam in (0.5, 40.0):
+            want, bits = np.zeros((loopf.NC, loopf.NT), np.int64), loopf.NC
+            for k in range(loopf.NC):
+                A, b = F[cl == k].astype(np.float64), (t - x)[cl == k].astype(np.float64)
+                if len(b) < 64:
+                    continue
+                w = np.linalg.solve(A.T @ A + 1e-3 * np.eye(loopf.NT), A.T @ b)
+                w = np.clip(np.round(w * 128), -loopf.TAPMAX, loopf.TAPMAX).astype(np.int64)
+                n = sum(loopf.eg_bits(v) for v in w)
+                if (b ** 2).sum() - ((b - A @ (w / 128)) ** 2).sum() > lam * n:
+                    want[k], bits = w, bits + n
+            got = loopf._fit_channel(x, t, F, loopf.members(cl), lam)
+            assert np.array_equal(got[0], want) and got[1] == bits, (c, lam)
 
 
 def test_threads_give_same_bytes():

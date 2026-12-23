@@ -43,21 +43,24 @@ if ac.NATIVE:
     _v, _l = ctypes.c_void_p, ctypes.c_int64
     ac._lib.pal_put.restype = _l
     ac._lib.pal_put.argtypes = [_v, _l, _l, _v, _v, ctypes.c_double, ctypes.c_int, _v, _v, ctypes.c_int, ctypes.c_int]
-    if not hasattr(ac._lib, "pal_put2"):
+    if not hasattr(ac._lib, "pal_put3"):
         raise ImportError("gsimg/ac_native.dll is older than gsimg/ac_native.cpp: build it again (see README, Run)")
-    ac._lib.pal_put2.restype = _l
-    ac._lib.pal_put2.argtypes = ac._lib.pal_put.argtypes + [ctypes.c_double, ctypes.c_double]
+    ac._lib.pal_put3.restype = _l
+    ac._lib.pal_put3.argtypes = ac._lib.pal_put.argtypes + [ctypes.c_double, ctypes.c_double, _v, _v, ctypes.c_double]
     ac._lib.pal_get.restype = _l
     ac._lib.pal_get.argtypes = [_v, _l, _l, _v, _v, ctypes.c_int, _v, ctypes.c_int]
 
 
-def encode(img, lam=0.0, magic=MAGIC, skip=None, cost=None, near=0, rare=0, bsym=False, fade=None, edge=None):
+def encode(img, lam=0.0, magic=MAGIC, skip=None, cost=None, near=0, rare=0, bsym=False, fade=None, edge=None,
+           stop=None):
     """img uint8 H x W x 3; skip: optional H x W bool, pixels left out (hybrid);
     cost: optional H x W float32 array, filled with the bits spent per pixel;
     near > 0: a new colour may be snapped to multiples of 2 near + 1 (GSP4 / GSP5),
     if it has at most rare pixels in the picture (rare 0: any);
     bsym: blend symbol (GSP6 / GSP7);
     fade, edge: factors on lam (default FADE_LAM, EDGE_LAM; 1 and 1 give the files of before 23 December).
+    stop: optional (limit, own, k), the first two float64 arrays of one element: gives up and
+    returns None once own + squared error + k * bytes passes limit (both may change meanwhile).
     Returns (bytes, the decoded picture; skipped pixels as given)."""
     magic = magic or (b"GSP3" if lam == 0 else b"GSP2")
     if bsym:
@@ -69,9 +72,13 @@ def encode(img, lam=0.0, magic=MAGIC, skip=None, cost=None, near=0, rare=0, bsym
     ids = np.zeros((H, W), np.int32)
     enc = ac.Encoder()
     skip = _skip(skip, H, W)
-    ac._lib.pal_put2(enc.h, H, W, rgb.ctypes.data, ids.ctypes.data, float(lam), VERSION[magic], _ptr(skip),
-                     None if cost is None else cost.ctypes.data, int(near), int(rare),
-                     float(FADE_LAM if fade is None else fade), float(EDGE_LAM if edge is None else edge))
+    limit, own, k = stop or (None, None, 0.0)
+    n = ac._lib.pal_put3(enc.h, H, W, rgb.ctypes.data, ids.ctypes.data, float(lam), VERSION[magic], _ptr(skip),
+                         None if cost is None else cost.ctypes.data, int(near), int(rare),
+                         float(FADE_LAM if fade is None else fade), float(EDGE_LAM if edge is None else edge),
+                         _ptr(limit), _ptr(own), float(k))
+    if n < 0:
+        return None
     nb = bytes([near]) if magic in HAS_NEAR else b""
     return HEAD.pack(magic, H, W, float(lam)) + nb + enc.finish(), rgb
 

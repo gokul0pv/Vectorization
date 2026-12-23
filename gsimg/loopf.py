@@ -122,21 +122,26 @@ def eg_bits(v, k=1):
 
 
 # ---- encoder ----
-def _fit_channel(x, t, F, cl, lam):
-    """Returns (taps NC x 12 int64, bits of the taps + class mask)."""
+def members(cl):
+    """The pixels of each class, as flat indexes."""
+    return [np.flatnonzero(cl == c) for c in range(NC)]
+
+
+def _fit_channel(x, t, F, mem, lam):
+    """mem: members(classes). Returns (taps NC x 12 int64, bits of the taps + class mask)."""
     taps = np.zeros((NC, NT), np.int64)
     bits = NC
-    e = (t - x).astype(np.float64)
+    e, F = (t - x).ravel(), F.reshape(-1, NT)
     for c in range(NC):
-        m = cl == c
-        if m.sum() < 64:
+        if len(mem[c]) < 64:
             continue
-        A, b = F[m].astype(np.float64), e[m]
-        w = np.linalg.solve(A.T @ A + 1e-3 * np.eye(NT), A.T @ b)
+        A, b = F[mem[c]].astype(np.float64), e[mem[c]].astype(np.float64)
+        G, r = A.T @ A, A.T @ b   # whole numbers, so exact
+        w = np.linalg.solve(G + 1e-3 * np.eye(NT), r)
         wi = np.clip(np.round(w * (1 << QS)), -TAPMAX, TAPMAX).astype(np.int64)
-        d = A @ (wi / (1 << QS))
+        d = wi / (1 << QS)
         tb = sum(eg_bits(v) for v in wi)
-        if ((b ** 2).sum() - ((b - d) ** 2).sum()) > lam * tb:
+        if 2 * d @ r - d @ G @ d > lam * tb:   # b.b - |b - A d|^2, the squared error saved
             taps[c] = wi
             bits += tb
     return taps, bits
@@ -148,6 +153,7 @@ def encode(rec, img, step):
     lam = C_LAM * float(step) * float(step)
     cl = classes(rec)
     H, W = cl.shape
+    mem = members(cl)
     th, tw = -(-H // CTU), -(-W // CTU)
     out = rec.copy()
     chosen = []
@@ -157,7 +163,7 @@ def encode(rec, img, step):
         best = (0.0, None)
         for ci in range(len(CLIPK)):
             F = feats(x, clip_of(step, ci))
-            taps, bits = _fit_channel(x, t, F, cl, lam)
+            taps, bits = _fit_channel(x, t, F, mem, lam)
             if not taps.any():
                 continue
             y = _filter(x, F, taps, cl)

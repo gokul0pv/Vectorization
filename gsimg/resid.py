@@ -173,8 +173,10 @@ def _reconstruct_tree(base, qs, steps, lv, H, W, cs=8):
     return np.clip(np.rint(base.astype(np.float64) + _rgb(rec)), 0, 255).astype(np.uint8)
 
 
-def encode(img, gsq=b"", step=4.0, chroma=1.15):
+def encode(img, gsq=b"", step=4.0, chroma=1.15, stop=None):
     """img uint8 H x W x 3; gsq the base file (b"" for none).
+    stop: optional (limit, own, k) as in pal.encode, for the formats with 4x4 leaves: gives
+    up and returns None once own + k * bytes passes limit.
     Returns (bytes, the decoded picture)."""
     img = np.asarray(img, np.uint8)
     H0, W0, _ = img.shape
@@ -196,11 +198,15 @@ def encode(img, gsq=b"", step=4.0, chroma=1.15):
             enc = ac.Encoder()
             rdo = RDO_MIX if (AMODE == 3 and RDO is not None) else RDO
             qs = tree.put(enc, [tree.gather(res[ch], lv, cs) for ch in range(3)], steps, size, act, dc, rdo, DEADZONE,
-                          AMODE, cs)
+                          AMODE, cs, stop if cs == 4 else None)
+            if qs is None:
+                continue
             data = enc.finish()
             if best is None or len(data) < len(best[1]):
                 best = ({v: k for k, v in TREE_SCHEME.items() if k not in LOOPF_MAGIC.values()}.get((int(dc), AMODE, cs), b"GSR?"),
                         data, qs, lv)
+        if best is None:
+            return None
         magic, data, qs, lv = best
         rec = _reconstruct_tree(base, qs, steps, lv, H, W, cs)[:H0, :W0]
         sec = b""

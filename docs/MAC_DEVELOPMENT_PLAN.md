@@ -76,13 +76,13 @@ data, picture = hybrid.encode_auto(img, step=5.0, workers=4)   # img: uint8 H x 
 ```
 
 - `workers=4` codes the candidates in threads and gives the same bytes. Keep the default of 1 inside a process pool, as the experiments do, and for very large screenshots, because each thread needs its own memory.
-- Encoding is 1.2 to 2 times faster than before on one thread and 2.2 to 4.7 times with four ([lab notes](FOLLOWUP.md#faster-gsh1-encoding-and-a-benchmark-without-cuda-23-december)).
+- The first round of speed work made encoding 1.2 to 2 times faster on one thread and 2.2 to 4.7 times with four ([lab notes](FOLLOWUP.md#faster-gsh1-encoding-and-a-benchmark-without-cuda-23-december)). The second takes another 3.6 times fewer instructions on real screenshots and 1.9 on fade screens ([lab notes](FOLLOWUP.md#faster-gsh1-encoding-second-round-23-december)).
 - `experiments/exp_auto.py` also needs the Kodak photos (`tools/get_kodak.sh`) and three pictures in `out/`, which are not in the repository.
 
 Open work, in the README's order:
 
 - [ ] Smooth fades: anti-aliased edges over a gradient take most of the bits.
-- [ ] Faster encoding: the loop filter fit (`loopf._fit_channel`) and the colour-index coder (`pal_put`) now take the most time.
+- [x] Faster encoding, second round: colour-index coder, early stops, loop filter fit. Pictures with photo tiles have the most left to gain (`tree.put`).
 
 ## 4. Use the blob benchmark locally
 

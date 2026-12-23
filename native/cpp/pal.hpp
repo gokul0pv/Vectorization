@@ -32,6 +32,7 @@
 
 namespace gspal {
 using gsmix::Model;
+using gsmix::Stop;
 
 // Bit-cost estimator (encoder only): nothing is written, the model is not updated.
 struct CostIO {
@@ -118,11 +119,12 @@ int64_t code_signed(Model& M, IO& io, int kind, uint64_t c1, uint64_t c2, int64_
 // its neighbours, one on an edge is not, so edges can take more. 1, 1: lam everywhere.
 // skip (optional, H x W): pixels not coded here (GSH1 hybrid: coded by the
 // transform coder); they count as outside the picture and keep id -1.
-// Returns the number of colours.
+// stop (encoder, optional): see Stop; checked once per row.
+// Returns the number of colours, or -1 if stopped.
 template <class IO>
 int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double lam, int ver = 1,
              const uint8_t* skip = nullptr, float* pcost = nullptr, int near = 0, int rare = 0,
-             double fade = 1, double edge = 1) {
+             double fade = 1, double edge = 1, const Stop* stop = nullptr) {
     Track<IO> io{io_in};   // pcost (optional, H x W): bits spent on each pixel
     // ver | 16 (GSP6/GSP7 = GSP2/GSP3 + near byte + blend symbol): after the neighbours,
     // a pixel may take A + alpha/16 (B - A), alpha 1..15, of a pair of the first 4
@@ -176,7 +178,9 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
         for (int k = 0; k < 3; ++k) { const int64_t d = int64_t(p[k]) - cols[size_t(c)][size_t(k)]; e += d * d; }
         return e;
     };
-    for (int64_t y = 0; y < H; ++y)
+    int64_t sse = 0;   // squared error so far (only with stop)
+    for (int64_t y = 0; y < H; ++y) {
+        if (stop && stop->passed(sse)) return -1;
         for (int64_t x = 0; x < W; ++x) {
             const int64_t i = y * W + x;
             uint8_t* px = rgb + i * 3;
@@ -251,11 +255,14 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
                     M.predict(P, ctx, 9, mix, k < 6 ? mix : -1, mix2);
                 }
             };
+            Model::Pred first;         // cand_pred(0), if the encoder's choice below made it (the
+            bool has_first = false;    // model does not change between that and the coding)
             auto cands = [&](auto& io2, int want) {
                 using IO2 = std::decay_t<decltype(io2)>;
                 for (int k = 0; k < nc; ++k) {
                     Model::Pred P;
-                    cand_pred(k, P);
+                    if (k == 0 && has_first) P = first;
+                    else cand_pred(k, P);
                     const int y = io2.bit(P.p1, IO2::DEC ? 0 : int(want == k));
                     if constexpr (!std::is_same_v<IO2, CostIO>) M.update(P, y);
                     if (y) return k;
@@ -463,14 +470,18 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
                     // one prediction per neighbour (CostIO never updates the model, so
                     // "is it k" costs the "no"s before k plus "yes" at k, summed in order)
                     double pre = 0;   // bits of "no" for the neighbours before k
-                    for (int k = 0; k < nc; ++k) {
+                    // every later option pays pre too, so once that alone reaches the best
+                    // score none of them can win (flat areas: after the first neighbour)
+                    auto open = [&] { return lam * pre < best; };
+                    for (int k = 0; k < nc && open(); ++k) {
                         Model::Pred P;
                         cand_pred(k, P);
+                        if (k == 0) { first = P; has_first = true; }
                         const double j = double(err(px, cand[k])) + lam * (pre + gsmix::cost_tab()[size_t(P.p1)]);
                         if (j < best) { best = j; bw = k; bt = -1; }
                         pre += gsmix::cost_tab()[size_t(4096 - P.p1)];
                     }
-                    if (nbp > 0) {   // blend symbol; seen and new then pay its "no"
+                    if (nbp > 0 && open()) {   // blend symbol; seen and new then pay its "no"
                         int64_t be;
                         const int bm = best_bsym(px, be);
                         CostIO cb, cn;
@@ -481,7 +492,7 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
                         blend_bit(cn, 0);
                         pre += cn.bits;
                     }
-                    if (ns > 0) {   // nearest seen colour that is not a neighbour's
+                    if (ns > 0 && open()) {   // nearest seen colour that is not a neighbour's
                         int32_t s = -1;
                         int64_t se = INT64_MAX;
                         // exact: shells of grid cells around px until no unvisited cell can
@@ -525,7 +536,7 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
                             if (j < best) { best = j; bw = SEEN; bt = s; }
                         }
                     }
-                    if (want == NEW) {
+                    if (want == NEW && open()) {
                         // near > 0: exact, or snapped if the colour is rare in the picture
                         // (a frequent colour is copied many times; its error would be too)
                         const uint32_t key = uint32_t(px[0]) << 16 | uint32_t(px[1]) << 8 | px[2];
@@ -595,8 +606,10 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
                 ts[size_t(hs)] = int32_t(i);
             }
             run[size_t(i)] = (w == cid) ? (x > 0 ? run[size_t(i - 1)] + 1 : 0) : 0;
+            if (stop) sse += err(px, cid);
             for (int k = 0; k < 3; ++k) px[k] = cols[size_t(cid)][size_t(k)];   // the decoded colour
         }
+    }
     return int64_t(cols.size());
 }
 }  // namespace gspal

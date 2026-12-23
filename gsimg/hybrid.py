@@ -68,19 +68,21 @@ def _fill(img, skip):
     return out
 
 
-def _photo_part(img, mask, tile, step):
-    """(GSR file, its picture) of the photo tiles; (b"", None) if there are none."""
+def _photo_part(img, mask, tile, step, stop=None):
+    """(GSR file, its picture) of the photo tiles; (b"", None) if there are none.
+    stop: as in resid.encode; None if it was stopped."""
     if not mask.any():
         return b"", None
-    return resid.encode(_fill(img, _pixels(mask, tile, *img.shape[:2])), b"", step)
+    return resid.encode(_fill(img, _pixels(mask, tile, *img.shape[:2])), b"", step, stop=stop)
 
 
-def _flat_part(img, mask, tile, lam, near, bsym):
-    """(GSP file, its picture) of the other tiles; (b"", None) if there are none."""
+def _flat_part(img, mask, tile, lam, near, bsym, stop=None):
+    """(GSP file, its picture) of the other tiles; (b"", None) if there are none.
+    stop: as in pal.encode; None if it was stopped."""
     if mask.all():
         return b"", None
     skip = _pixels(mask, tile, *img.shape[:2]) if mask.any() else None
-    return pal.encode(img, lam, skip=skip, near=near, bsym=bsym)
+    return pal.encode(img, lam, skip=skip, near=near, bsym=bsym, stop=stop)
 
 
 def _join(img, mask, tile, photo, flat):
@@ -122,7 +124,11 @@ def encode_auto(img, step=5.0, c=C_PICK, reps=PICK_REPS, nears=PICK_NEARS, bsym=
     mask with each near of nears (if it has colour-index tiles). At a high lam
     the colour-index coder can break up fades and lose to photo tiles that are
     worse than its own finer file, so PICK_FINER is tried when photo tiles win.
-    The photo part depends only on the mask, so it is coded once per mask.
+    The photo part depends only on the mask, so it is coded once per mask. A
+    part is given up once its score (photo part: its bytes), with that of the
+    other part if known, passes the best file's: it could not win, so the result
+    is the same. So all photo and none are coded first, the likelier one before
+    the other, and of the masks between the part that is likelier to be stopped.
     workers > 1 codes the parts of the candidates in threads: same bytes, more
     memory (leave it at 1 inside a process pool, and for very large pictures)."""
     img = np.ascontiguousarray(np.asarray(img, np.uint8))
@@ -136,34 +142,66 @@ def encode_auto(img, step=5.0, c=C_PICK, reps=PICK_REPS, nears=PICK_NEARS, bsym=
         """A function that returns f(*a), computed once: in the pool, or when first asked."""
         return pool.submit(f, *a).result if pool else functools.cache(lambda: f(*a))
 
-    def flat(m, near, sym, f=1):
-        return later(_flat_part, img, m, TILE, lam * f, near, sym)
+    per_byte = c * step * step * 8
+    limit = np.array([np.inf])   # the best score so far; running parts read it
 
-    def finish(m, photo, part):
-        buf, rec = _join(img, m, TILE, photo(), part())
-        return ((rec.astype(np.float64) - img) ** 2).sum() + c * step * step * 8 * len(buf), buf, rec
+    def score(part, m, own):
+        """Sets own to what the finished part of the pixels m adds to the score (0 until then)."""
+        if part is not None and part[1] is not None:
+            own[0] = ((part[1][m].astype(np.float64) - img[m]) ** 2).sum() + per_byte * len(part[0])
+        return part
+
+    def photo_part(m, own, other):
+        return score(_photo_part(img, m, TILE, step, (limit, other, per_byte)), _pixels(m, TILE, *img.shape[:2]), own)
+
+    def flat_part(m, near, sym, f, own, other):
+        return score(_flat_part(img, m, TILE, lam * f, near, sym, (limit, other, per_byte)),
+                     ~_pixels(m, TILE, *img.shape[:2]), own)
+
+    def flat(m, near, sym, other, f=1):
+        """other: the score of the photo part."""
+        return later(flat_part, m, near, sym, f, np.zeros(1), other)
+
+    def finish(m, photo, part, photo_first=False):
+        parts = [None, None]
+        for j in (0, 1) if photo_first else (1, 0):
+            parts[j] = (photo, part)[j]()
+            if parts[j] is None:   # stopped: worse than the best
+                return np.inf, None, None
+        photo, part = parts
+        buf, rec = _join(img, m, TILE, photo, part)
+        return ((rec.astype(np.float64) - img) ** 2).sum() + per_byte * len(buf), buf, rec
 
     try:
+        likely = np.ones_like(masks[0]) if masks[0].mean() > 0.3 else np.zeros_like(masks[0])
+        jobs = []
+        for i in sorted(range(len(masks)), key=lambda i: ((masks[i] != likely).any(), 0 < masks[i].mean() < 1)):
+            own, own_flat = np.zeros(1), np.zeros(1)   # the scores of the photo and of the flat part
+            part = later(flat_part, masks[i], 0, bsym, 1, own_flat, own)
+            jobs.append((i, own, later(photo_part, masks[i], own, own_flat), part))
         best = None
-        for m, photo, part in [(m, later(_photo_part, img, m, TILE, step), flat(m, 0, bsym)) for m in masks]:
-            cand = finish(m, photo, part)
-            if best is None or cand[0] < best[0]:
-                best, mask, best_photo = cand, m, photo
+        for i, own, photo, part in jobs:
+            cand = finish(masks[i], photo, part, photo_first=best is not None and mask.all())
+            if best is None or (cand[0], i) < (best[0], bi):   # equal: the first of masks
+                best, bi, mask, best_photo, best_own = cand, i, masks[i], photo, own
+                limit[0] = best[0]
         fine = 1
         if mask.any():
             none = np.zeros_like(mask)
-            for f, part in [(f, flat(none, 0, bsym, f)) for f in PICK_FINER]:
+            for f, part in [(f, flat(none, 0, bsym, np.zeros(1), f)) for f in PICK_FINER]:
                 cand = finish(none, lambda: (b"", None), part)
                 if cand[0] < best[0] and len(cand[1]) <= len(best[1]):
-                    best, mask, best_photo, fine = cand, none, lambda: (b"", None), f
+                    best, mask, best_photo, best_own, fine = cand, none, lambda: (b"", None), np.zeros(1), f
+                    limit[0] = best[0]
         if not mask.all():
             bk = 0
-            for k, part in [(k, flat(mask, k, bsym, fine)) for k in nears]:
+            for k, part in [(k, flat(mask, k, bsym, best_own, fine)) for k in nears]:
                 cand = finish(mask, best_photo, part)
                 if cand[0] < best[0]:
                     best, bk = cand, k
+                    limit[0] = best[0]
             if PICK_BSYM and not bsym:   # then the blend symbol (GSP6) with the best near
-                cand = finish(mask, best_photo, flat(mask, bk, True, fine))
+                cand = finish(mask, best_photo, flat(mask, bk, True, best_own, fine))
                 if cand[0] < best[0] and (not BSYM_NO_GROW or len(cand[1]) <= len(best[1])):
                     best = cand
         return best[1], best[2]

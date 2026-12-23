@@ -688,6 +688,36 @@ __declspec(dllexport) void rc9_put_rdo(void* e, int dcpred, int ch, const double
 
 // ---- GSRB / GSRC: as GSR9 / GSRA with 4x4 leaves (cell size cs = 4) ----
 extern "C" {
+// Encoder, partition choice (gsimg/tree.py _est_bits): the ideal adaptive code length of
+// each level of q (nb blocks of nn levels, zigzag order, bw blocks per row), context =
+// band x nonzeros so far (0, 1, 2+) x left + upper block's level (0, 1, 2+); levels from
+// 15 up add an Exp-Golomb code, nonzero ones a sign bit. inc: weight of one occurrence.
+__declspec(dllexport) void est_bits(const int64_t* q, int64_t nb, int64_t nn, int64_t bw, const int64_t* band, double inc,
+                                    double* out) {
+    int64_t seen[36][16] = {}, total[36] = {};
+    for (int64_t b = 0; b < nb; ++b) {
+        const int64_t* c = q + b * nn;
+        const int64_t* l = b % bw ? c - nn : nullptr;
+        const int64_t* u = b >= bw ? c - bw * nn : nullptr;
+        int nz = 0;
+        for (int64_t i = 0; i < nn; ++i) {
+            const int64_t m = gsmix::iabs(c[i]);
+            const int64_t lu = (l ? gsmix::iabs(l[i]) : 0) + (u ? gsmix::iabs(u[i]) : 0);
+            const size_t ctx = size_t((band[i] * 3 + nz) * 3 + std::min<int64_t>(lu, 2)), s = size_t(std::min<int64_t>(m, 15));
+            double bits = -std::log2((1 + inc * double(seen[ctx][s]++)) / (16 + inc * double(total[ctx]++)));
+            if (m) {
+                int extra = 1;
+                if (m >= 15) {
+                    ++extra;
+                    for (int64_t x = (m - 14) >> 1; x; x >>= 1) extra += 2;
+                }
+                bits += extra;
+                if (nz < 2) ++nz;
+            }
+            out[b * nn + i] = bits;
+        }
+    }
+}
 __declspec(dllexport) void rcB_part_put(void* e, const int32_t* sizes, int64_t bh, int64_t bw, int cs) {
     EncIO io{static_cast<Enc*>(e)};
     gsmix::part_walk(io, const_cast<int32_t*>(sizes), bh, bw, cs);
@@ -705,12 +735,14 @@ __declspec(dllexport) void rcB_get(void* d, int dcpred, int ch, int64_t* q, cons
     gsmix::walk(M, io, dcpred, ch, q, qy, qco, sizes, bh, bw, mag, lmag,
                 [](const gsmix::Feat&, int64_t, int64_t) { return int64_t(0); }, cs);
 }
-__declspec(dllexport) void rcB_put_rdo(void* e, int dcpred, int ch, const double* x, int64_t* q, const int64_t* qy,
+// limit (may be null), own, k: early stop (gsmix::Stop); returns 0 if stopped, else 1.
+__declspec(dllexport) int rcB_put_rdo2(void* e, int dcpred, int ch, const double* x, int64_t* q, const int64_t* qy,
                                        const int64_t* qco, const int32_t* sizes, int64_t bh, int64_t bw, int32_t* mag,
-                                       const int32_t* lmag, double lam, int cs) {
+                                       const int32_t* lmag, double lam, int cs, const double* limit, const double* own, double k) {
     EncIO io{static_cast<Enc*>(e)};
     gsmix::Model M;
-    gsmix::walk(M, io, dcpred, ch, q, qy, qco, sizes, bh, bw, mag, lmag,
+    const gsmix::Stop stop{limit, own, k, &io.e->bytes};
+    return gsmix::walk(M, io, dcpred, ch, q, qy, qco, sizes, bh, bw, mag, lmag,
                 [&](const gsmix::Feat& f, int64_t idx, int64_t off) -> int64_t {
                     const double xv = x[idx] - double(off), ax = std::fabs(xv);
                     const int64_t r = int64_t(std::floor(ax + 0.5));
@@ -723,7 +755,7 @@ __declspec(dllexport) void rcB_put_rdo(void* e, int dcpred, int ch, const double
                         if (c1 < c0) best = r - 1;
                     }
                     return xv < 0 ? -best : best;
-                }, cs);
+                }, cs, limit ? &stop : nullptr);
 }
 }
 
@@ -735,11 +767,14 @@ __declspec(dllexport) int64_t pal_put(void* e, int64_t H, int64_t W, uint8_t* rg
     EncIO io{static_cast<Enc*>(e)};
     return gspal::walk(io, H, W, rgb, id, lam, ver, skip, cost, near, rare);
 }
-// pal_put with factors on lam for fade and edge pixels (gspal::walk).
-__declspec(dllexport) int64_t pal_put2(void* e, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double lam, int ver,
-                                         const uint8_t* skip, float* cost, int near, int rare, double fade, double edge) {
+// pal_put with factors on lam for fade and edge pixels, and (limit not null) an early
+// stop, which returns -1 (gspal::walk, gsmix::Stop).
+__declspec(dllexport) int64_t pal_put3(void* e, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double lam, int ver,
+                                         const uint8_t* skip, float* cost, int near, int rare, double fade, double edge,
+                                         const double* limit, const double* own, double k) {
     EncIO io{static_cast<Enc*>(e)};
-    return gspal::walk(io, H, W, rgb, id, lam, ver, skip, cost, near, rare, fade, edge);
+    const gsmix::Stop stop{limit, own, k, &io.e->bytes};
+    return gspal::walk(io, H, W, rgb, id, lam, ver, skip, cost, near, rare, fade, edge, limit ? &stop : nullptr);
 }
 __declspec(dllexport) int64_t pal_get(void* d, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, int ver,
                                         const uint8_t* skip, int near) {
@@ -750,7 +785,7 @@ __declspec(dllexport) int64_t pal_get(void* d, int64_t H, int64_t W, uint8_t* rg
 
 // ---- per-coefficient bit costs (encoder only, GSH1's tile choice) ----
 extern "C" {
-// As rcB_put_rdo; bits (out, coding order) gets the bits spent on each
+// As rcB_put_rdo2; bits (out, coding order) gets the bits spent on each
 // coefficient: everything coded between one level() call and the next.
 __declspec(dllexport) void rcB_put_rdo_cost(void* e, int dcpred, int ch, const double* x, int64_t* q, const int64_t* qy,
                                             const int64_t* qco, const int32_t* sizes, int64_t bh, int64_t bw, int32_t* mag,

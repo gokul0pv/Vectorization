@@ -753,3 +753,43 @@ The twelfth photo file (commons_14, step 2.4) went from 92 to 76 dB at 0.6% fewe
 **Tried and dropped:** coding a seen colour as a residual when that is cheaper than its index (−3 to +5% with ids kept, much worse without); searching more λ values for the lowest J (J −15%, but +1% BD-rate: it only moves along the curve).
 
 **Not done:** the private screenshots, Kodak, and the README tables were not measured again. `gsimg/ac_native.dll` must be rebuilt on every machine (`pal.py` says so if it is old).
+
+## Edge pixels on fades: four ideas, none kept (23 December)
+
+Prototypes in a scratch copy of `pal.hpp`; nothing in the coder changed. BD-rate, lossy, against the current encoder. "Tuning" and "held-out" are the picture lists of `exp_fade_lam.py`.
+
+| Idea | GSP alone | Full GSH1 search |
+|---|---|---|
+| Blend a neighbour colour with the predicted gradient background (W + N − NW, or the row above moved by this row's step) | 4 fade screens: +2.3% / +1.5% against GSP2, no better than GSP6 as it is (+1.8%) | not run |
+| Alpha in 1/32 instead of 1/16 | same 4 screens: +0.8% against GSP2 | not run |
+| Blend symbol pays 3 extra bits when it adds a colour to the list | tuning: GSP6 against GSP2 goes from +3.4% to −2.0%; held-out: from +2.3% to +0.1% | tried next to the current GSP6: held-out −0.43% → −0.61% |
+| Fade class 1-2 levels instead of 1-6 (3-6 levels then count as edge, λ × 6) | tuning −0.9%, held-out −0.4% (13/17) | 8 fade screens −0.4% (6/8, cards +1.5%), 6 other screens +0.2% (1/6) |
+
+- **The gradient background is not the problem.** The nearest two-neighbour blend is already as close as the blend with a predicted background (median L1 error 6.0 against 6.1 on hero, 5.2 against 5.8 on logo).
+- **Why GSP6 alone is worse than GSP2 on some screens:** the choice is made pixel by pixel and does not see that a blend adds a colour, which makes later indexes longer. The 3-bit charge fixes most of that. Inside GSH1 it hardly shows, because the search already drops GSP6 where it loses, and it costs one more coding of the flat part. Worth adding if GSP6 is ever used without the search.
+- **GSP gains do not carry over to GSH1 one to one:** the search has other options where the plain coder was weak. Check encoder changes with `hybrid.encode_auto` before keeping them.
+- Also tried on the tuning pictures: a charge on new colours (web_article up to +12%), and other factors for edges above 16 and 64 levels (within ±0.6% on average).
+
+## Faster GSH1 encoding, second round (23 December)
+
+Same files, less work. Against commit 808a43e: 54 of 54 files byte-identical (27 pictures, steps 5 and 16), each decoded and checked.
+
+Measured in instructions, one thread, step 5, because other programs were using the CPU and times swung 2 to 4 times:
+
+| Pictures | Before (10⁹) | After (10⁹) | Factor |
+|---|---|---|---|
+| 14 real screenshots | 1203 | 339 | 3.6 (1.7 to 4.6) |
+| 8 fade screens | 401 | 212 | 1.9 (1.7 to 2.2) |
+| 5 others (4 drawings, the ribbons sample) | 123 | 40 | 3.1 (1.9 to 5.1) |
+| 1920 × 1080 mosaic of the real screenshots | 472 | 106 | 4.5 (62 → 15 s of CPU time, peak memory 891 → 384 MB) |
+
+- **Lossy colour-index coder** (`pal.hpp`): every option for a pixel also pays the "no" of the neighbours before it. Once λ times those bits reaches the best score so far, no later option can win, so the rest is not priced. On flat areas that is after the first neighbour. The first prediction is then used again for the coding.
+- **Parts that cannot win are given up** (`gsmix::Stop`, checked once per row): the flat part by its score so far, the photo part by its bytes, each with the score of the other part once that is known. Text screens gain most: as all photo they need 4 to 8 times the best score in bytes alone.
+- **Order of the candidates** (`encode_auto`): all photo and none first, the likelier one before the other; then the masks between, starting with the part that is likelier to be stopped. Ties still go to the first mask of the old order.
+- **Mixing model** (`mix.hpp`): loops over a fixed 12 inputs in 32-bit integers, so they vectorise. The decoder uses the same code.
+- **Partition choice** (`tree._est_bits`): native (`est_bits`), exactly equal to the numpy version.
+- **Loop filter fit** (`loopf._fit_channel`): the error saved is computed from the sums of products, not from the pixels again.
+
+`test_encode_auto.py` checks that the search picks the same file with and without the early stops. Pictures where photo tiles win gain least (`qt_dashboard` 1.7): there `tree.put` and the loop filter are now most of the work.
+
+Not measured: 3838 × 2070, the Windows PC, and clean wall-clock times. `gsimg/ac_native.dll` must be rebuilt on every machine.
