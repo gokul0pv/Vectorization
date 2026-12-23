@@ -828,3 +828,38 @@ The old encoder, before the build started: 73 s (screens) and 154 s (mixed) with
 - **Arithmetic coder:** a shift in place of a 128-bit division, as the total is always 4096.
 
 **Tried and dropped:** always coding the top eighth first (cost 4% where photo tiles win, and missed photos further down); writing the coder's bits in runs (no gain); `-O3` and `-mcpu` (no gain).
+
+## Faster GSH1 encoding, fourth round: no numpy in the hot path (23 December)
+
+Same files, less work. Against commit d0ab6ae: the same 66 files byte-identical and decoded, with the NEON code and with the plain loops (`-DGSMIX_SCALAR`).
+
+Instructions, one thread:
+
+| Pictures | Before (10⁹) | After (10⁹) | Factor | Factor, plain loops |
+|---|---|---|---|---|
+| 14 real screenshots, steps 5 and 16 | 423 | 276 | 1.53 | 1.32 |
+| 8 fade screens, steps 5 and 16 | 315 | 215 | 1.47 | 1.33 |
+| 5 others, steps 5 and 16 | 53 | 35 | 1.49 | 1.32 |
+| 4 photo crops, 3 steps | 465 | 403 | 1.15 | 0.99 |
+| 3838 × 2070, screens, step 5 | 383 | 252 | 1.52 | |
+| 3838 × 2070, screens and photos, step 5 | 892 | 658 | 1.36 | |
+
+The plain-loops column compares with the old NEON build, so the real gain there is larger.
+
+Seconds at 3838 × 2070 for the encoder **before** this round (load average 4 at the start):
+
+| Picture | Workers | Wall-clock s | CPU s | Peak memory, MB |
+|---|---|---|---|---|
+| screens | 1 | 33.5 | 32.6 | 1255 |
+| screens | 4 | 25.9 | 52.8 | 1218 |
+| mixed | 1 | 116.6 | 90.4 | 1185 |
+| mixed | 4 | 46.5 | 114.7 | 1666 |
+
+The seconds after it are not known yet: another project was being built during that run (even the unchanged decoder took twice as long).
+
+- **Partition cost, transforms and decoded picture** (`native/cpp/tree_enc.hpp`, encoder only): were numpy in `tree.choose_rows`, `tree.gather` and `resid._reconstruct_tree`. Only the transforms that a leaf uses are computed, blocks of zeros are skipped, and a block's code length takes one logarithm of a product instead of one per coefficient. The numpy versions stay: the decoder uses them, so each decode checks the native code.
+- **Rounding ties:** at steps such as 5 and 14, coefficients of exactly half a step are common, and the last bit of the DCT decides which way they go. A faster DCT changed 10 of the 66 files by a few bytes. `tree_gather` therefore adds in the order of numpy's matrix product on a Mac (Accelerate, found by trial: fused multiply-add, k upwards; even and odd k apart for size 4 and the first pass of size 8). The partition cost uses the faster DCT, as nothing ties there. Other machines have another BLAS, so files made on Windows may differ from older Windows files by a few bytes; they decode the same everywhere.
+- **Colour-index choice** (`pal.hpp`): an option is no longer priced to its end once its running cost passes the best one.
+- **Scores and joins** (`hybrid.py`): `cv2.norm` and `np.copyto`; exact, as the sums are whole numbers.
+
+**Tried and dropped:** only half of the symmetric sums in the loop filter fit (no gain).

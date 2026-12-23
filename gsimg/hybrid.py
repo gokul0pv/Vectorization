@@ -54,18 +54,19 @@ def _fill(img, skip):
     """The picture the transform coder sees: photo pixels kept, the rest grey,
     or inpainted inside 32x32 areas that hold photo pixels."""
     H, W, _ = img.shape
-    out = np.full_like(img, 128)
-    out[skip] = img[skip]
-    near = np.zeros((H, W), bool)
-    for y in range(0, H, 32):
-        for x in range(0, W, 32):
-            if skip[y:y + 32, x:x + 32].any():
-                near[y:y + 32, x:x + 32] = True
+    out = np.where(skip[..., None], img, np.uint8(128))
+    areas = np.maximum.reduceat(np.maximum.reduceat(skip, np.arange(0, H, 32), 0), np.arange(0, W, 32), 1)
+    near = _pixels(areas, 32, H, W)
     hole = (near & ~skip).astype(np.uint8)
     if hole.any():
         out = cv2.inpaint(out, hole, 3, cv2.INPAINT_TELEA)
         out[~near] = 128
     return out
+
+
+def _sse(a, b, mask=None):
+    """Summed squared error of two uint8 pictures, over the pixels of mask (exact: whole numbers)."""
+    return cv2.norm(a, b, cv2.NORM_L2SQR, None if mask is None else mask.astype(np.uint8))
 
 
 def _photo_part(img, mask, tile, step, stop=None):
@@ -92,9 +93,9 @@ def _join(img, mask, tile, photo, flat):
     skip = _pixels(mask, tile, H, W)
     rec = np.zeros_like(img)
     if r_photo is not None:
-        rec[skip] = r_photo[skip]
+        np.copyto(rec, r_photo, where=skip[..., None])
     if r_flat is not None:
-        rec[~skip] = r_flat[~skip]
+        np.copyto(rec, r_flat, where=~skip[..., None])
     kind = 0 if not mask.any() else 1 if mask.all() else 2
     bits = np.packbits(mask.ravel()).tobytes() if kind == 2 else b""
     return HEAD.pack(MAGIC, H, W, tile, kind) + bits + struct.pack("<I", len(gsp)) + gsp + gsr, rec
@@ -148,7 +149,7 @@ def encode_auto(img, step=5.0, c=C_PICK, reps=PICK_REPS, nears=PICK_NEARS, bsym=
     def score(part, m, own):
         """Sets own to what the finished part of the pixels m adds to the score (0 until then)."""
         if part is not None and part[1] is not None:
-            own[0] = ((part[1][m].astype(np.float64) - img[m]) ** 2).sum() + per_byte * len(part[0])
+            own[0] = _sse(part[1], img, m) + per_byte * len(part[0])
         return part
 
     def photo_part(m, own, other):
@@ -170,7 +171,7 @@ def encode_auto(img, step=5.0, c=C_PICK, reps=PICK_REPS, nears=PICK_NEARS, bsym=
                 return np.inf, None, None
         photo, part = parts
         buf, rec = _join(img, m, TILE, photo, part)
-        return ((rec.astype(np.float64) - img) ** 2).sum() + per_byte * len(buf), buf, rec
+        return _sse(rec, img) + per_byte * len(buf), buf, rec
 
     try:
         likely = np.ones_like(masks[0]) if masks[0].mean() > 0.3 else np.zeros_like(masks[0])

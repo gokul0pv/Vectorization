@@ -231,7 +231,7 @@ GSP also stores screenshots **exactly**. On the 14 real-renderer screenshots it 
 |---|---|
 | `gsimg/hybrid.py` | **GSH1:** the one encoder; finds photo tiles and splits the picture between GSP and GSRC |
 | `gsimg/pal.py`, `native/cpp/pal.hpp` | **GSP:** colour-index coder for screenshots and flat art |
-| `gsimg/resid.py`, `gsimg/tree.py`, `native/cpp/gsr.hpp`, `native/cpp/mix.hpp` | **GSR2–GSRE:** photo transform coder and its context-mixing coefficient coder |
+| `gsimg/resid.py`, `gsimg/tree.py`, `native/cpp/gsr.hpp`, `native/cpp/mix.hpp`, `native/cpp/tree_enc.hpp` (encoder only) | **GSR2–GSRE:** photo transform coder and its context-mixing coefficient coder |
 | `gsimg/loopf.py`, `native/cpp/loopf.hpp` | **Loop filter** of GSRD / GSRE: 7×7 filter trained by the encoder per picture |
 | `gsimg/model.py` | Blob model, renderer (CUDA, Triton or PyTorch kernel), CUDA-graph fitting loop |
 | `gsimg/rects.py` | Boxes: finding flat regions and lines |

@@ -38,6 +38,10 @@ using gsmix::Stop;
 struct CostIO {
     static constexpr bool DEC = false;
     double bits = 0;
+    // The option costs e + lam * (pre + bits). Once that reaches best it cannot win and the
+    // rest is not priced (bits is then too low, but the score is still not below best).
+    double e = 0, lam = 0, pre = 0, best = 1e300;
+    bool lost() const { return e + lam * (pre + bits) >= best; }
     int bit(int p1, int y) {
         bits += gsmix::cost_tab()[size_t(y ? p1 : 4096 - p1)];
         return y;
@@ -58,6 +62,12 @@ struct Track {
     }
     uint64_t raw(uint64_t v, int k) { bits += k; return in.raw(v, k); }
 };
+
+template <class IO>
+bool lost(const IO& io) {
+    if constexpr (std::is_same_v<IO, CostIO>) return io.lost();
+    else return false;
+}
 
 template <class IO>
 int cbit(Model& M, IO& io, const uint64_t* ctx, int nin, int mix, int actx, int mix2, int y) {
@@ -87,6 +97,7 @@ int64_t code_signed(Model& M, IO& io, int kind, uint64_t c1, uint64_t c2, int64_
         ctx[2] = hv({102 + salt, kind, j, int64_t(c2)});
         ctx[3] = hv({103 + salt, kind, j, int64_t(c1), int64_t(c2)});
         const int y = cbit(M, io, ctx, 4, mb + kind * 16 + j, -1, -1, int(a_in > j));
+        if (lost(io)) return 0;
         if (!y) break;
         a = j + 1;
     }
@@ -322,6 +333,7 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
                     const int depth = std::min(lg - 1 - b, 15);
                     const int bit = cbit(M, io2, ctx, 6, MI + depth, -1, MI + 20 + depth, int((target >> b) & 1));
                     v |= int64_t(bit) << b;
+                    if (lost(io2)) break;
                 }
                 return int32_t(v);
             };
@@ -414,6 +426,8 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
                 if (bb < 0) return -1;
                 CostIO c0, c1;
                 newcol(c0, p, -1, cz);
+                c1.lam = 1;
+                c1.best = c0.bits;
                 newcol(c1, p, bb, cz);
                 return c1.bits < c0.bits ? bb : -1;
             };
@@ -519,9 +533,9 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
                     if (nbp > 0 && open()) {   // blend symbol; seen and new then pay its "no"
                         int64_t be;
                         const int bm = best_bsym(px, be);
-                        CostIO cb, cn;
-                        blend_bit(cb, 1);
-                        blend_sym(cb, bm);
+                        CostIO cb{0, double(be), lam, pre, best}, cn;
+                        if (!cb.lost()) blend_bit(cb, 1);
+                        if (!cb.lost()) blend_sym(cb, bm);
                         const double j = double(be) + lam * (pre + cb.bits);
                         if (j < best) { best = j; bw = BL; bt = -1; want_bm = bm; }
                         blend_bit(cn, 0);
@@ -564,9 +578,9 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
                             }
                         }
                         if (s >= 0) {
-                            CostIO ce;
-                            seen_bit(ce, 1);
-                            index(ce, s);
+                            CostIO ce{0, double(se), lam, pre, best};
+                            if (!ce.lost()) seen_bit(ce, 1);
+                            if (!ce.lost()) index(ce, s);
                             const double j = double(se) + lam * (pre + ce.bits);
                             if (j < best) { best = j; bw = SEEN; bt = s; }
                         }
@@ -577,8 +591,9 @@ int64_t walk(IO& io_in, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double 
                         const uint32_t key = uint32_t(px[0]) << 16 | uint32_t(px[1]) << 8 | px[2];
                         const int ncz = near > 0 && (rare <= 0 || cnt[key] <= rare) ? 2 : 1;
                         for (int cz = 0; cz < ncz; ++cz) {
-                            CostIO ce;
+                            CostIO ce{0, 0, lam, pre, best};
                             if (ns > 0) seen_bit(ce, 0);
+                            if (ce.lost()) continue;
                             const std::array<uint8_t, 3> c = newcol(ce, px, pick_mode(px, cz), cz);
                             int64_t e = 0;
                             for (int k = 0; k < 3; ++k) e += (int64_t(px[k]) - c[size_t(k)]) * (int64_t(px[k]) - c[size_t(k)]);

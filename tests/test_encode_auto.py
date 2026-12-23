@@ -111,8 +111,8 @@ def test_top_of_the_picture_is_coded_as_in_the_whole():
     for dc, a, b in zip((False, True), whole, top):
         assert np.array_equal(a[:h // 4], b), dc
         ea, eb = ac.Encoder(), ac.Encoder()
-        qa = resid._tree_put(ea, res, a, tree.leaves(a, 4), steps, None, dc, 4, None)
-        qb = resid._tree_put(eb, res[:, :h], b, tree.leaves(b, 4), steps, None, dc, 4, None)
+        qa = resid._tree_put(ea, res, a, steps, None, dc, 4, None)
+        qb = resid._tree_put(eb, res[:, :h], b, steps, None, dc, 4, None)
         assert all(np.array_equal(x[:len(y)], y) for x, y in zip(qa, qb)), dc
         assert len(ea.finish()) > len(eb.finish())
 
@@ -196,6 +196,49 @@ def test_threads_give_same_bytes():
     for name, img, step in CASES:
         one, four = hybrid.encode_auto(img, step), hybrid.encode_auto(img, step, workers=4)
         assert one[0] == four[0] and np.array_equal(one[1], four[1]), name
+
+
+def _residual():
+    """A photo with an empty part (blocks of zeros have a path of their own)."""
+    img = np.asarray(Image.open(ROOT / "open_images" / "commons_07.jpg").convert("RGB"))[:320, :416]
+    res = resid._ycc(img.astype(np.float64) - 128)
+    res[:, 40:200, 30:300] = 0
+    return res
+
+
+def test_native_partition_cost_is_the_numpy_one():
+    """Strip by strip, with both DC modes; a step of 0.1 gives escapes."""
+    x = _residual()[0]
+    for step in (0.1, 5.0, 14.0):
+        for n in tree.SIZES4:
+            cost, states = tree._Cost(n, x.shape[1], (False, True)), ({}, {})
+            for y in range(0, len(x), 128):
+                part = np.ascontiguousarray(x[y:y + 128])
+                e, bits = cost.strip(part, step, resid.DEADZONE)
+                c = tree.blocks(part, n)
+                q = np.sign(c) * np.floor(np.abs(c) / step + 0.5 - resid.DEADZONE)
+                assert np.allclose(e.ravel(), ((c - q * step) ** 2).sum(1), rtol=1e-9, atol=1e-9), (step, n, y)
+                for dc in (False, True):
+                    want = tree._est_bits(q.astype(np.int64), n, x.shape[1] // n, dc, states[dc])
+                    assert np.allclose(bits[int(dc)].ravel(), want, rtol=1e-9, atol=1e-9), (step, n, y, dc)
+
+
+def test_native_transforms_and_picture_are_the_numpy_ones():
+    res = _residual()
+    H, W = res.shape[1:]
+    base = np.random.default_rng(4).integers(0, 256, (H, W, 3), np.uint8)
+    for step in (0.7, 5.0, 14.0):
+        steps = resid._steps(step, 1.15)
+        size = tree.choose(res, steps, resid.DEADZONE, True, tree.SIZES4)
+        lv = tree.leaves(size, 4)
+        assert {n for _, _, n in lv} == set(tree.SIZES4), step
+        slow = [tree.gather(res[ch], lv, 4) for ch in range(3)]
+        for ch in range(3):
+            # on a Mac the very same doubles; other BLAS libraries may round the last bit differently
+            assert np.allclose(tree.coefs(res[ch], size, 4), slow[ch], rtol=0, atol=1e-9), (step, ch)
+        qs = [np.round(slow[ch] / steps[ch]).astype(np.int64) for ch in range(3)]
+        want = resid._reconstruct_tree(base, qs, steps, lv, H, W, 4)
+        assert np.array_equal(resid._picture(base, qs, steps, size, 4), want), step
 
 
 def test_est_bits_is_the_adaptive_code_length():

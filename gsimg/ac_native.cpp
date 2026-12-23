@@ -10,6 +10,7 @@
 
 #include "../native/cpp/mix.hpp"   // GSR9 / GSRA coefficient coder (shared with the C++ decoder)
 #include "../native/cpp/pal.hpp"   // GSP1 colour-index coder (shared with the C++ decoder)
+#include "../native/cpp/tree_enc.hpp"   // DCTs, partition cost and decoded picture (encoder only)
 
 namespace {
 constexpr uint64_t FULL = 1ull << 32, HALF = 1ull << 31, QUARTER = 1ull << 30, MASK = FULL - 1;
@@ -924,5 +925,27 @@ __declspec(dllexport) void loopf_apply(const uint8_t* rec, const uint8_t* img, c
             gain[y / 64 * tw + x / 64] += e0 * e0 - e1 * e1;
         }
     }
+}
+}
+
+// ---- transforms and partition cost of gsimg/tree.py, encoder side (native/cpp/tree_enc.hpp) ----
+// tabs: D, zz, band of the sizes 4, 8, 16, 32, as 12 pointers.
+extern "C" {
+__declspec(dllexport) void* tree_cost_new(const void* const* tabs, int n, int64_t W, const int32_t* dcs, int ndc) {
+    return new treeenc::Cost(reinterpret_cast<const treeenc::Tab*>(tabs)[treeenc::index_of(n)], n, W, dcs, ndc);
+}
+__declspec(dllexport) void tree_cost_free(void* c) { delete static_cast<treeenc::Cost*>(c); }
+__declspec(dllexport) void tree_cost_strip(void* c, const double* x, int64_t H, int64_t W, double step, double deadzone,
+                                           double inc, double* e, double* bits) {
+    static_cast<treeenc::Cost*>(c)->strip(x, H, W, step, deadzone, inc, e, bits);
+}
+__declspec(dllexport) void tree_gather(const double* x, int64_t W, const int32_t* size, int64_t bh, int64_t bw, int cs,
+                                       const void* const* tabs, double* out) {
+    treeenc::gather(x, W, size, bh, bw, cs, reinterpret_cast<const treeenc::Tab*>(tabs), out);
+}
+__declspec(dllexport) void tree_picture(const int64_t* const* q, const double* steps, const int32_t* size, int64_t bh,
+                                        int64_t bw, int cs, const void* const* tabs, int filter, const uint8_t* base,
+                                        uint8_t* out) {
+    treeenc::picture(q, steps, size, bh, bw, cs, reinterpret_cast<const treeenc::Tab*>(tabs), filter != 0, base, out);
 }
 }

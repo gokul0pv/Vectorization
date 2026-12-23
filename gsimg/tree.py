@@ -45,6 +45,16 @@ if ac.NATIVE:
         _fn.restype = None
         _fn.argtypes = _args
     ac._lib.rcB_put_rdo2.restype = _i
+    if not hasattr(ac._lib, "tree_picture"):
+        raise ImportError("gsimg/ac_native.dll is older than gsimg/ac_native.cpp: build it again (see README, Run)")
+    for _name, _args in (("tree_cost_new", [_v, _i, _l, _v, _i]), ("tree_cost_free", [_v]),
+                         ("tree_cost_strip", [_v, _v, _l, _l, _d, _d, _d, _v, _v]),
+                         ("tree_gather", [_v, _l, _v, _l, _l, _i, _v, _v]),
+                         ("tree_picture", [_v, _v, _v, _l, _l, _i, _v, _i, _v, _v])):
+        _fn = getattr(ac._lib, _name)
+        _fn.restype = None
+        _fn.argtypes = _args
+    ac._lib.tree_cost_new.restype = _v
 
 
 def _tables(n):
@@ -59,6 +69,8 @@ def _tables(n):
 
 
 T = {n: _tables(n) for n in SIZES4}
+_KEEP = [np.ascontiguousarray(t, d) for n in SIZES4 for t, d in ((T[n][0], np.float64), (T[n][1], np.int64), (T[n][3], np.int64))]
+_TABS = (ctypes.c_void_p * len(_KEEP))(*[a.ctypes.data for a in _KEEP])   # for native/cpp/tree_enc.hpp
 
 
 def blocks(x, n):
@@ -96,8 +108,8 @@ def _med_dc(q, bw):
 
 
 def _est_bits(q, n, bw, dcpred, state=None):
-    """Ideal adaptive code length per block (estimate for the partition choice;
-    native: ac_native.cpp est_bits). state: a dict, empty at first, to go on with
+    """Ideal adaptive code length per block (ac_native.cpp est_bits). The partition choice
+    uses _Cost, which gives the same bits faster (tests/test_encode_auto.py). state: a dict, empty at first, to go on with
     the rows of blocks below those of the last call."""
     state = {} if state is None else state
     raw, above = state.get("raw"), state.get("above")
@@ -111,6 +123,26 @@ def _est_bits(q, n, bw, dcpred, state=None):
                      None if above is None else above.ctypes.data)
     state["raw"], state["above"] = last, q[-bw:].copy()
     return b.sum(1)
+
+
+class _Cost:
+    """Error and bits per block of one channel at one block size, strip by strip
+    (native/cpp/tree_enc.hpp Cost): blocks, dead-zone rounding and _est_bits for each of dcpreds."""
+
+    def __init__(self, n, W, dcpreds):
+        self.n, self.modes = n, np.array(dcpreds, np.int32)
+        self.h = ac._lib.tree_cost_new(_TABS, n, W, self.modes.ctypes.data, len(self.modes))
+
+    def __del__(self):
+        ac._lib.tree_cost_free(self.h)
+
+    def strip(self, x, step, deadzone):
+        """x: float64, C order. Returns (squared error per block, bits per mode and block)."""
+        H, W = x.shape
+        shape = H // self.n, W // self.n
+        e, b = np.empty(shape), np.empty((len(self.modes), *shape))
+        ac._lib.tree_cost_strip(self.h, x.ctypes.data, H, W, step, deadzone, INC, e.ctypes.data, b.ctypes.data)
+        return e, b
 
 
 def choose(res, steps, deadzone, dcpred, sizes=SIZES):
@@ -131,27 +163,21 @@ ROWS = 128   # height of the strips of choose_rows (a multiple of 32)
 def choose_rows(res, steps, deadzone, dcpreds, sizes=SIZES):
     """choose_each from top to bottom: after each strip, (the partitions so far, the bits
     so far, estimated with the best single block size)."""
+    res = np.ascontiguousarray(res, np.float64)
     H, W = res.shape[1:]
-    states = {}
+    costs = {(n, ch): _Cost(n, W, dcpreds) for n in sizes for ch in range(3)}
     done, bits = [[] for _ in dcpreds], dict.fromkeys(sizes, 0.0)
     for y in range(0, H, ROWS):
         part = res[:, y:y + ROWS]
-        h = part.shape[1]
         Js = [{} for _ in dcpreds]
         for n in sizes:
-            js = [0.0] * len(dcpreds)
+            js = 0.0
             for ch in range(3):
-                c = blocks(part[ch], n)
-                s = steps[ch]
-                q = np.sign(c) * np.floor(np.abs(c) / s + 0.5 - deadzone)
-                e = ((c - q * s) ** 2).sum(1)
-                q = q.astype(np.int64)
-                for i, dc in enumerate(dcpreds):
-                    b = _est_bits(q, n, W // n, dc, states.setdefault((n, ch, i), {}))
-                    js[i] = js[i] + e + LAM_SPLIT * s * s * b
-                    bits[n] += b.sum() / len(dcpreds)
+                e, b = costs[n, ch].strip(part[ch], steps[ch], deadzone)
+                js = js + e + LAM_SPLIT * steps[ch] * steps[ch] * b
+                bits[n] += b.sum() / len(dcpreds)
             for J, j in zip(Js, js):
-                J[n] = j.reshape(h // n, W // n)
+                J[n] = j
         for d, J in zip(done, Js):
             d.append(_partition(J, steps, sizes))
         yield [np.ascontiguousarray(np.concatenate(d)) for d in done], min(bits.values())
@@ -196,6 +222,21 @@ def gather(res_ch, lv, cs=8):
     H, W = res_ch.shape
     C = {n: blocks(res_ch, n) for n in {n for _, _, n in lv}}
     return np.concatenate([C[n][(cy * cs // n) * (W // n) + cx * cs // n] for cy, cx, n in lv])
+
+
+def coefs(res_ch, size, cs=8):
+    """gather for the partition size, native: only the transforms that are used."""
+    x, out = np.ascontiguousarray(res_ch, np.float64), np.empty(res_ch.size)
+    ac._lib.tree_gather(x.ctypes.data, x.shape[1], size.ctypes.data, *size.shape, cs, _TABS, out.ctypes.data)
+    return out
+
+
+def picture(base, qs, steps, size, cs, deblock):
+    """resid._reconstruct_tree, native (the same bytes); deblock: with the filter of resid.DEBLOCK."""
+    out, steps = np.empty_like(base), np.array(steps, np.float64)
+    ac._lib.tree_picture((ctypes.c_void_p * 3)(*[q.ctypes.data for q in qs]), steps.ctypes.data, size.ctypes.data, *size.shape,
+                         cs, _TABS, int(deblock), base.ctypes.data, out.ctypes.data)
+    return out
 
 
 def place(flat, lv, H, W, cs=8):
