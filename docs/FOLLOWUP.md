@@ -772,7 +772,7 @@ Prototypes in a scratch copy of `pal.hpp`; nothing in the coder changed. BD-rate
 
 ## Faster GSH1 encoding, second round (23 December)
 
-Same files, less work. Against commit 808a43e: 54 of 54 files byte-identical (27 pictures, steps 5 and 16), each decoded and checked.
+Same files, less work. Against commit 12dc1ba: 54 of 54 files byte-identical (27 pictures, steps 5 and 16), each decoded and checked.
 
 Measured in instructions, one thread, step 5, because other programs were using the CPU and times swung 2 to 4 times:
 
@@ -796,7 +796,7 @@ Not measured: the Windows PC. `gsimg/ac_native.dll` must be rebuilt on every mac
 
 ## Faster GSH1 encoding, third round, and 3838 × 2070 (23 December)
 
-Same files, less work. Against commit 1424455: 66 of 66 files byte-identical (27 pictures at steps 5 and 16, 4 photo crops at steps 1.2, 5 and 14), each decoded and checked, with the NEON code and with the plain loops that other machines use (`-DGSMIX_SCALAR`).
+Same files, less work. Against commit a852f47: 66 of 66 files byte-identical (27 pictures at steps 5 and 16, 4 photo crops at steps 1.2, 5 and 14), each decoded and checked, with the NEON code and with the plain loops that other machines use (`-DGSMIX_SCALAR`).
 
 Instructions, one thread, step 5:
 
@@ -831,7 +831,7 @@ The old encoder, before the build started: 73 s (screens) and 154 s (mixed) with
 
 ## Faster GSH1 encoding, fourth round: no numpy in the hot path (23 December)
 
-Same files, less work. Against commit d0ab6ae: the same 66 files byte-identical and decoded, with the NEON code and with the plain loops (`-DGSMIX_SCALAR`).
+Same files, less work. Against commit 16bb7d2: the same 66 files byte-identical and decoded, with the NEON code and with the plain loops (`-DGSMIX_SCALAR`).
 
 Instructions, one thread:
 
