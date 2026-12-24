@@ -38,11 +38,23 @@ if ac.NATIVE:
                          ("rc9_get", [_v, _i, _i, _v, _v, _v, _v, _l, _l, _v, _v]),
                          ("rc9_put_rdo", [_v, _i, _i, _v, _v, _v, _v, _v, _l, _l, _v, _v, _d]),
                          ("rcB_part_put", [_v, _v, _l, _l, _i]), ("rcB_part_get", [_v, _v, _l, _l, _i]),
+                         ("est_bits", [_v, _l, _l, _l, _v, _d, _v, _v, _v]),
                          ("rcB_get", [_v, _i, _i, _v, _v, _v, _v, _l, _l, _v, _v, _i]),
-                         ("rcB_put_rdo", [_v, _i, _i, _v, _v, _v, _v, _v, _l, _l, _v, _v, _d, _i])):
+                         ("rcB_put_rdo2", [_v, _i, _i, _v, _v, _v, _v, _v, _l, _l, _v, _v, _d, _i, _v, _v, _d])):
         _fn = getattr(ac._lib, _name)
         _fn.restype = None
         _fn.argtypes = _args
+    ac._lib.rcB_put_rdo2.restype = _i
+    if not hasattr(ac._lib, "tree_picture"):
+        raise ImportError("gsimg/ac_native.dll is older than gsimg/ac_native.cpp: build it again (see README, Run)")
+    for _name, _args in (("tree_cost_new", [_v, _i, _l, _v, _i]), ("tree_cost_free", [_v]),
+                         ("tree_cost_strip", [_v, _v, _l, _l, _d, _d, _d, _v, _v]),
+                         ("tree_gather", [_v, _l, _v, _l, _l, _i, _v, _v]),
+                         ("tree_picture", [_v, _v, _v, _l, _l, _i, _v, _i, _v, _v])):
+        _fn = getattr(ac._lib, _name)
+        _fn.restype = None
+        _fn.argtypes = _args
+    ac._lib.tree_cost_new.restype = _v
 
 
 def _tables(n):
@@ -57,6 +69,8 @@ def _tables(n):
 
 
 T = {n: _tables(n) for n in SIZES4}
+_KEEP = [np.ascontiguousarray(t, d) for n in SIZES4 for t, d in ((T[n][0], np.float64), (T[n][1], np.int64), (T[n][3], np.int64))]
+_TABS = (ctypes.c_void_p * len(_KEEP))(*[a.ctypes.data for a in _KEEP])   # for native/cpp/tree_enc.hpp
 
 
 def blocks(x, n):
@@ -93,55 +107,88 @@ def _med_dc(q, bw):
     return q
 
 
-def _est_bits(q, n, bw, dcpred):
-    """Ideal adaptive code length per block (estimate for the partition choice)."""
+def _est_bits(q, n, bw, dcpred, state=None):
+    """Ideal adaptive code length per block (ac_native.cpp est_bits). The partition choice
+    uses _Cost, which gives the same bits faster (tests/test_encode_auto.py). state: a dict, empty at first, to go on with
+    the rows of blocks below those of the last call."""
+    state = {} if state is None else state
+    raw, above = state.get("raw"), state.get("above")
+    last = q[-bw:].copy()
     if dcpred:
-        q = _med_dc(q, bw)
-    band = T[n][3]
-    m = np.abs(q)
-    nb = len(m)
-    idx = np.arange(nb)
-    left = np.zeros_like(m)
-    up = np.zeros_like(m)
-    left[idx % bw > 0] = m[idx[idx % bw > 0] - 1]
-    up[bw:] = m[:-bw]
-    nzb = np.minimum(np.cumsum(m != 0, 1) - (m != 0), 2)
-    ctx = ((np.broadcast_to(band, m.shape) * 3 + nzb) * 3 + np.minimum(left + up, 2)).ravel()
-    sym = np.minimum(m, 15).ravel()
-    out = np.empty(len(sym))
-    for c in np.unique(ctx):
-        i = np.flatnonzero(ctx == c)
-        s = sym[i]
-        order = np.argsort(s, kind="stable")
-        ss = s[order]
-        first = np.r_[0, np.flatnonzero(np.diff(ss)) + 1]
-        seen = np.empty(len(s))
-        seen[order] = np.arange(len(s)) - np.repeat(first, np.diff(np.r_[first, len(s)]))
-        out[i] = -np.log2((1 + INC * seen) / (16 + INC * np.arange(len(s))))
-    b = out.reshape(m.shape)
-    esc = np.maximum(m - 15, 0)
-    b += np.where(m >= 15, 2 * np.floor(np.log2(esc + 1)) + 1, 0) + (m > 0)
+        q = _med_dc(q, bw) if raw is None else _med_dc(np.concatenate([raw, q]), bw)[bw:]
+    q, band = np.ascontiguousarray(q, np.int64), T[n][3].astype(np.int64)
+    counts = state.setdefault("counts", np.zeros((36, 17), np.int64))
+    b = np.empty(q.shape)
+    ac._lib.est_bits(q.ctypes.data, len(q), n * n, bw, band.ctypes.data, INC, b.ctypes.data, counts.ctypes.data,
+                     None if above is None else above.ctypes.data)
+    state["raw"], state["above"] = last, q[-bw:].copy()
     return b.sum(1)
+
+
+class _Cost:
+    """Error and bits per block of one channel at one block size, strip by strip
+    (native/cpp/tree_enc.hpp Cost): blocks, dead-zone rounding and _est_bits for each of dcpreds."""
+
+    def __init__(self, n, W, dcpreds):
+        self.n, self.modes = n, np.array(dcpreds, np.int32)
+        self.h = ac._lib.tree_cost_new(_TABS, n, W, self.modes.ctypes.data, len(self.modes))
+
+    def __del__(self):
+        ac._lib.tree_cost_free(self.h)
+
+    def strip(self, x, step, deadzone):
+        """x: float64, C order. Returns (squared error per block, bits per mode and block)."""
+        H, W = x.shape
+        shape = H // self.n, W // self.n
+        e, b = np.empty(shape), np.empty((len(self.modes), *shape))
+        ac._lib.tree_cost_strip(self.h, x.ctypes.data, H, W, step, deadzone, INC, e.ctypes.data, b.ctypes.data)
+        return e, b
 
 
 def choose(res, steps, deadzone, dcpred, sizes=SIZES):
     """Partition: int32 map of leaf sizes per cell (cell = the smallest size)."""
+    return choose_each(res, steps, deadzone, (dcpred,), sizes)[0]
+
+
+def choose_each(res, steps, deadzone, dcpreds, sizes=SIZES):
+    """choose for each of dcpreds; the transforms are shared."""
+    for parts, _ in choose_rows(res, steps, deadzone, dcpreds, sizes):
+        pass
+    return parts
+
+
+ROWS = 128   # height of the strips of choose_rows (a multiple of 32)
+
+
+def choose_rows(res, steps, deadzone, dcpreds, sizes=SIZES):
+    """choose_each from top to bottom: after each strip, (the partitions so far, the bits
+    so far, estimated with the best single block size)."""
+    res = np.ascontiguousarray(res, np.float64)
     H, W = res.shape[1:]
-    J = {}
-    for n in sizes:
-        j = 0.0
-        for ch in range(3):
-            c = blocks(res[ch], n)
-            s = steps[ch]
-            q = np.sign(c) * np.floor(np.abs(c) / s + 0.5 - deadzone)
-            e = ((c - q * s) ** 2).sum(1)
-            j = j + e + LAM_SPLIT * s * s * _est_bits(q.astype(np.int64), n, W // n, dcpred)
-        J[n] = j.reshape(H // n, W // n)
+    costs = {(n, ch): _Cost(n, W, dcpreds) for n in sizes for ch in range(3)}
+    done, bits = [[] for _ in dcpreds], dict.fromkeys(sizes, 0.0)
+    for y in range(0, H, ROWS):
+        part = res[:, y:y + ROWS]
+        Js = [{} for _ in dcpreds]
+        for n in sizes:
+            js = 0.0
+            for ch in range(3):
+                e, b = costs[n, ch].strip(part[ch], steps[ch], deadzone)
+                js = js + e + LAM_SPLIT * steps[ch] * steps[ch] * b
+                bits[n] += b.sum() / len(dcpreds)
+            for J, j in zip(Js, js):
+                J[n] = j
+        for d, J in zip(done, Js):
+            d.append(_partition(J, steps, sizes))
+        yield [np.ascontiguousarray(np.concatenate(d)) for d in done], min(bits.values())
+
+
+def _partition(J, steps, sizes):
     flag = LAM_SPLIT * steps[0] ** 2
     four = lambda a: a.reshape(a.shape[0] // 2, 2, a.shape[1] // 2, 2).sum((1, 3))
     cs = sizes[0]
-    size = np.full((H // cs, W // cs), cs, np.int32)
     best = J[cs]
+    size = np.full(best.shape, cs, np.int32)
     for n in sizes[1:]:   # bottom up: one n x n leaf or its four best quarters
         js = four(best) + flag
         use = J[n] + flag <= js
@@ -177,6 +224,21 @@ def gather(res_ch, lv, cs=8):
     return np.concatenate([C[n][(cy * cs // n) * (W // n) + cx * cs // n] for cy, cx, n in lv])
 
 
+def coefs(res_ch, size, cs=8):
+    """gather for the partition size, native: only the transforms that are used."""
+    x, out = np.ascontiguousarray(res_ch, np.float64), np.empty(res_ch.size)
+    ac._lib.tree_gather(x.ctypes.data, x.shape[1], size.ctypes.data, *size.shape, cs, _TABS, out.ctypes.data)
+    return out
+
+
+def picture(base, qs, steps, size, cs, deblock):
+    """resid._reconstruct_tree, native (the same bytes); deblock: with the filter of resid.DEBLOCK."""
+    out, steps = np.empty_like(base), np.array(steps, np.float64)
+    ac._lib.tree_picture((ctypes.c_void_p * 3)(*[q.ctypes.data for q in qs]), steps.ctypes.data, size.ctypes.data, *size.shape,
+                         cs, _TABS, int(deblock), base.ctypes.data, out.ctypes.data)
+    return out
+
+
 def place(flat, lv, H, W, cs=8):
     """Inverse of gather + inverse DCTs: (H, W) residual."""
     out = np.empty((H, W))
@@ -204,12 +266,14 @@ def edge_masks(lv, H, W, cs=8):
     return v, h
 
 
-def put(enc, coefs, steps, size, act, dcpred, rdo, deadzone, amode=0, cs=8):
+def put(enc, coefs, steps, size, act, dcpred, rdo, deadzone, amode=0, cs=8, stop=None):
     """coefs: 3 flat coding-order arrays. Codes partition + channels; returns levels.
     amode 0: activity from act (the base); 1: causal, from the left/upper leaves'
     coefficients; 2: as 1, chroma also uses the luma of the same cells (GSR7/8);
-    3: as 2 with the mixing coder (GSR9/GSRA)."""
+    3: as 2 with the mixing coder (GSR9/GSRA).
+    stop (cs 4 only): as in pal.encode, by the bytes alone; None if it was stopped."""
     bh, bw = size.shape
+    limit, own, k = stop or (None, None, 0.0)
     if cs != 8:   # GSRB / GSRC
         assert amode == 3 and rdo is not None
         ac._lib.rcB_part_put(enc.h, size.ctypes.data, bh, bw, cs)
@@ -218,10 +282,13 @@ def put(enc, coefs, steps, size, act, dcpred, rdo, deadzone, amode=0, cs=8):
             x = np.ascontiguousarray(coefs[ch] / steps[ch])
             q = np.zeros(len(x), np.int64)
             mag = np.zeros(bh * bw, np.int32)
-            ac._lib.rcB_put_rdo(enc.h, int(dcpred), ch, x.ctypes.data, q.ctypes.data,
-                                qs[0].ctypes.data if ch > 0 else None, qs[1].ctypes.data if ch == 2 else None,
-                                size.ctypes.data, bh, bw, mag.ctypes.data, mags[0].ctypes.data if ch > 0 else None,
-                                float(rdo), cs)
+            done = ac._lib.rcB_put_rdo2(enc.h, int(dcpred), ch, x.ctypes.data, q.ctypes.data,
+                                       qs[0].ctypes.data if ch > 0 else None, qs[1].ctypes.data if ch == 2 else None,
+                                       size.ctypes.data, bh, bw, mag.ctypes.data, mags[0].ctypes.data if ch > 0 else None,
+                                       float(rdo), cs, None if stop is None else limit.ctypes.data,
+                                       None if stop is None else own.ctypes.data, float(k))
+            if not done:
+                return None
             qs.append(q)
             mags.append(mag)
         return qs

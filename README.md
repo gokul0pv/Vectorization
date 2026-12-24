@@ -76,7 +76,7 @@ The same encoder on 17 real screenshots of up to 3838 × 2070 pixels (app window
 
 ## Where it is not better yet
 
-1. **Smooth colour fades.** Glossy logos are only 2% smaller and a softly shaded dark toolbar 12%. A fade is neither flat nor photo-like, so neither coder fits it well. This is the next thing to fix.
+1. **Smooth colour fades.** Glossy logos are only 2% smaller and a softly shaded dark toolbar 12%. A fade is neither flat nor photo-like, so neither coder fits it well. On 23 December the encoder got 5% better on eight new fade screens ([notes](docs/FOLLOWUP.md#fades-a-higher-λ-where-errors-do-not-spread-23-december)); the numbers in this README are from before that.
 2. **Windows full of photos** gain about 30%, against 50% on plain windows.
 3. **Encoding speed.** A large screenshot still takes minutes, against about one second for AVIF. Opening a file is fast.
 4. **The shape idea itself.** On photos, blobs alone make files 2.2× AVIF's size, and a blob base adds nothing under the photo coder. The photo gains come from GSRC alone. The shape files win only on renders and glossy art (next section).
@@ -219,7 +219,7 @@ GSP also stores screenshots **exactly**. On the 14 real-renderer screenshots it 
 ├── tools/          Command-line tools: benchmark, figures, test pictures, downloads
 ├── experiments/    One script per experiment (exp_*.py); results in results/
 ├── tests/          Round-trip tests: Python and C++ decoders must match exactly
-├── testimgs/       Screenshot test pictures (drawn and real-renderer)
+├── testimgs/       Screenshot test pictures (drawn, real-renderer, fades)
 ├── open_images/    56 public-domain / CC0 / NASA test pictures with sources
 ├── samples/        Sample files and their decoded outputs
 ├── models/         Weights of the learned initialiser
@@ -231,7 +231,7 @@ GSP also stores screenshots **exactly**. On the 14 real-renderer screenshots it 
 |---|---|
 | `gsimg/hybrid.py` | **GSH1:** the one encoder; finds photo tiles and splits the picture between GSP and GSRC |
 | `gsimg/pal.py`, `native/cpp/pal.hpp` | **GSP:** colour-index coder for screenshots and flat art |
-| `gsimg/resid.py`, `gsimg/tree.py`, `native/cpp/gsr.hpp`, `native/cpp/mix.hpp` | **GSR2–GSRE:** photo transform coder and its context-mixing coefficient coder |
+| `gsimg/resid.py`, `gsimg/tree.py`, `native/cpp/gsr.hpp`, `native/cpp/mix.hpp`, `native/cpp/tree_enc.hpp` (encoder only) | **GSR2–GSRE:** photo transform coder and its context-mixing coefficient coder |
 | `gsimg/loopf.py`, `native/cpp/loopf.hpp` | **Loop filter** of GSRD / GSRE: 7×7 filter trained by the encoder per picture |
 | `gsimg/model.py` | Blob model, renderer (CUDA, Triton or PyTorch kernel), CUDA-graph fitting loop |
 | `gsimg/rects.py` | Boxes: finding flat regions and lines |
@@ -247,7 +247,7 @@ GSP also stores screenshots **exactly**. On the 14 real-renderer screenshots it 
 | `tools/make_tests.py`, `tools/make_screens.py` | Screenshot test pictures (drawn and real-renderer) |
 | `tools/get_kodak.sh`, `tools/get_open_images.py` | Download the Kodak set and the open test pictures |
 | `experiments/exp_auto.py`, `exp_gsp.py`, `exp_gsp_real.py`, `exp_shots.py` | The GSH1 and GSP benchmarks behind the charts above |
-| `tests/` | `test_gsp.py`, `test_gsr2.py`, `test_ac_native.py` |
+| `tests/` | `test_gsp.py`, `test_gsr2.py`, `test_ac_native.py`, `test_encode_auto.py`, `test_bench.py`, `test_fades.py` |
 | `docs/TECHNICAL.md` | File formats, commands, everything tried |
 | `docs/FOLLOWUP.md` | Dated lab notes from 30 November on |
 | `docs/RESEARCH.md` | Research map: papers, books and open source, 1980 to 2026 |
@@ -269,6 +269,9 @@ g++ -O3 -march=native -std=c++17 native/cpp/gsq_view.cpp -o native/cpp/gsq_view.
 # tests: Python and C++ decoders give exactly the encoder's picture
 python tests/test_gsp.py
 python tests/test_gsr2.py
+python tests/test_encode_auto.py
+python tests/test_fades.py
+python tests/test_bench.py
 
 # one encoder for any picture: GSH1 vs AVIF over a quality range
 python experiments/exp_auto.py
@@ -276,6 +279,7 @@ python experiments/exp_auto.py
 # shape files: fit + benchmark
 python tools/bench.py my_image.png --n 4000,8000 --lam 0.2,0.8 --tag test
 python tools/bench.py my_screenshot.png --n 1000,2000 --lam 0.02,0.05 --symbols --tag test
+python tools/bench.py my_image.png --quick --n 500 --lam 0.2   # does it run here? (no GPU needed)
 
 # decode any file (no Python, no GPU)
 native/cpp/gsq_view.exe out/my_image_8000_sq_0.8.gsq picture.png --scale 4 --csv blobs.csv
@@ -284,7 +288,7 @@ native/cpp/gsq_view.exe out/my_image_8000_sq_0.8.gsq picture.png --scale 4 --csv
 python tools/make_readme_figs.py
 ```
 
-Build commands for the Rust and CUDA parts are in [docs/TECHNICAL.md](docs/TECHNICAL.md).
+Build commands for the Rust and CUDA parts are in [docs/TECHNICAL.md](docs/TECHNICAL.md). For a Mac (build commands, what runs without CUDA), see [docs/MAC_DEVELOPMENT_PLAN.md](docs/MAC_DEVELOPMENT_PLAN.md).
 
 ## Further reading
 

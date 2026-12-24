@@ -173,8 +173,45 @@ def _reconstruct_tree(base, qs, steps, lv, H, W, cs=8):
     return np.clip(np.rint(base.astype(np.float64) + _rgb(rec)), 0, 255).astype(np.uint8)
 
 
-def encode(img, gsq=b"", step=4.0, chroma=1.15):
+def _picture(base, qs, steps, size, cs):
+    """_reconstruct_tree for the encoder: native unless the filter is not the usual one."""
+    if DEBLOCK not in (None, (1.0, 0.5, 0.25)):
+        return _reconstruct_tree(base, qs, steps, tree.leaves(size, cs), *base.shape[:2], cs)
+    return tree.picture(np.ascontiguousarray(base), qs, steps, size, cs, DEBLOCK is not None)
+
+
+TRY_AT = 1.6   # stop: a trial coding once the estimated size is this many times what is left (then doubled)
+
+
+def _tree_put(enc, res, size, steps, act, dc, cs, stop):
+    rdo = RDO_MIX if (AMODE == 3 and RDO is not None) else RDO
+    return tree.put(enc, [tree.coefs(res[ch], size, cs) for ch in range(3)], steps, size, act, dc, rdo, DEADZONE, AMODE,
+                    cs, stop)
+
+
+def _partitions(res, steps, dcs, cs, stop):
+    """tree.choose_each, or None if the top of the picture alone passes the limit of stop:
+    once the estimate says so, the top is coded to be sure. Partition and coder go from top
+    to bottom and each channel starts afresh, so the whole file has the levels of the top
+    too and is at least as long (16 bytes for the coder's rounding)."""
+    at = TRY_AT
+    for parts, bits in tree.choose_rows(res, steps, DEADZONE, dcs, tree.SIZES4 if cs == 4 else tree.SIZES):
+        h = parts[0].shape[0] * cs
+        if stop and h < res.shape[1]:
+            limit, own, k = stop
+            if k * bits / 8 > at * (limit[0] - own[0]):
+                more = (limit + 16 * k, own, k)
+                if all(_tree_put(ac.Encoder(), res[:, :h], size, steps, None, dc, cs, more) is None
+                       for dc, size in zip(dcs, parts)):
+                    return None
+                at *= 2
+    return parts
+
+
+def encode(img, gsq=b"", step=4.0, chroma=1.15, stop=None):
     """img uint8 H x W x 3; gsq the base file (b"" for none).
+    stop: optional (limit, own, k) as in pal.encode, for the formats with 4x4 leaves: gives
+    up and returns None once own + k * bytes passes limit.
     Returns (bytes, the decoded picture)."""
     img = np.asarray(img, np.uint8)
     H0, W0, _ = img.shape
@@ -182,27 +219,33 @@ def encode(img, gsq=b"", step=4.0, chroma=1.15):
     assert base.shape == img.shape, "the base must have the picture's size"
     img, base = _pad(img, 32 if TREE else 8), _pad(base, 32 if TREE else 8)
     H, W, _ = img.shape
+    res = _ycc(img.astype(np.float64) - base)
+    steps = _steps(step, chroma)
+    cs = 4 if (SMALL and AMODE == 3) else 8
+    dcs = (False, True) if DCPRED else (False,)
+    stop = stop if TREE and cs == 4 else None
+    if TREE:
+        sizes = _partitions(res, steps, dcs, cs, stop)
+        if sizes is None:
+            return None
     e = _energy(base)
     edges = np.quantile(e, [0.3, 0.5, 0.7, 0.85, 0.95]).astype(np.uint32)
     act = np.searchsorted(edges, e).astype(np.int32)
-    res = _ycc(img.astype(np.float64) - base)
-    steps = _steps(step, chroma)
     if TREE:
         best = None
-        cs = 4 if (SMALL and AMODE == 3) else 8
-        for dc in ((False, True) if DCPRED else (False,)):
-            size = tree.choose(res, steps, DEADZONE, dc, tree.SIZES4 if cs == 4 else tree.SIZES)
-            lv = tree.leaves(size, cs)
+        for dc, size in zip(dcs, sizes):
             enc = ac.Encoder()
-            rdo = RDO_MIX if (AMODE == 3 and RDO is not None) else RDO
-            qs = tree.put(enc, [tree.gather(res[ch], lv, cs) for ch in range(3)], steps, size, act, dc, rdo, DEADZONE,
-                          AMODE, cs)
+            qs = _tree_put(enc, res, size, steps, act, dc, cs, stop)
+            if qs is None:
+                continue
             data = enc.finish()
             if best is None or len(data) < len(best[1]):
                 best = ({v: k for k, v in TREE_SCHEME.items() if k not in LOOPF_MAGIC.values()}.get((int(dc), AMODE, cs), b"GSR?"),
-                        data, qs, lv)
-        magic, data, qs, lv = best
-        rec = _reconstruct_tree(base, qs, steps, lv, H, W, cs)[:H0, :W0]
+                        data, qs, size)
+        if best is None:
+            return None
+        magic, data, qs, size = best
+        rec = _picture(base, qs, steps, size, cs)[:H0, :W0]
         sec = b""
         if LOOPF and magic in LOOPF_MAGIC:
             sec, rec = loopf.encode(rec, img[:H0, :W0], step)

@@ -24,6 +24,10 @@
 #include <cmath>
 #include <cstdint>
 #include <vector>
+#if defined(__ARM_NEON) && defined(__aarch64__) && !defined(GSMIX_SCALAR)
+#include <arm_neon.h>
+#define GSMIX_NEON 1
+#endif
 
 namespace gsmix {
 inline int64_t iabs(int64_t v) { return v < 0 ? -v : v; }
@@ -62,6 +66,7 @@ struct Tabs {
 inline const Tabs& tabs() { static const Tabs t; return t; }
 
 constexpr int NIN = 9;          // magnitude inputs (signs use the first 6)
+constexpr int LANES = 12;       // the inputs and the bias (at NIN), padded so that loops over them vectorise
 constexpr int LIMIT = 127;      // counter adaptation: rate 1 / (n + 1.5), n up to LIMIT
 constexpr int LR = 25;          // mixer learning rate (w += err12 * st * LR >> 16)
 constexpr int W0 = 13107;       // initial weight 0.2 (16.16)
@@ -74,12 +79,43 @@ constexpr int NMIX = NMIX_OLD + 96 + 6 + 576;
 constexpr int NAPM = 288 + 96;
 inline int apm_of(int mix) { return mix < MIX4 ? mix : mix - MIX4 + 288; }
 
+// Sum of w * st over the lanes, and w += g * st >> 16 clamped to +-2^24. The compilers do
+// not vectorise the plain loops, so there is a NEON version; both give the same integers.
+inline int64_t dot_lanes(const int32_t* w, const int32_t* st) {
+#ifdef GSMIX_NEON
+    int64x2_t d = vdupq_n_s64(0);
+    for (int i = 0; i < LANES; i += 4) {
+        const int32x4_t a = vld1q_s32(w + i), b = vld1q_s32(st + i);
+        d = vmlal_high_s32(vmlal_s32(d, vget_low_s32(a), vget_low_s32(b)), a, b);
+    }
+    return vaddvq_s64(d);
+#else
+    int64_t d = 0;
+    for (int i = 0; i < LANES; ++i) d += int64_t(w[i]) * st[i];
+    return d;
+#endif
+}
+inline void train_lanes(int32_t* w, const int32_t* st, int32_t g) {   // |g * st| < 4096 * 25 * 2048 < 2^31
+#ifdef GSMIX_NEON
+    const int32x4_t lo = vdupq_n_s32(-(1 << 24)), hi = vdupq_n_s32(1 << 24);
+    for (int i = 0; i < LANES; i += 4) {
+        const int32x4_t v = vsraq_n_s32(vld1q_s32(w + i), vmulq_n_s32(vld1q_s32(st + i), g), 16);
+        vst1q_s32(w + i, vminq_s32(vmaxq_s32(v, lo), hi));
+    }
+#else
+    for (int i = 0; i < LANES; ++i) w[i] = std::min(std::max(w[i] + ((g * st[i]) >> 16), -(1 << 24)), 1 << 24);
+#endif
+}
+
 struct Model {
+    const Tabs& T = tabs();
     std::vector<uint32_t> t;    // counter: p16 (probability of 1) | n << 16
-    std::vector<std::array<int32_t, NIN + 1>> w;
+    std::vector<std::array<int32_t, LANES>> w;
     std::vector<uint16_t> apm;  // NAPM x 33
     Model() { reset(); }
     void reset() {
+        has_first = false;
+        nfound = 0;
         t.assign(size_t(1) << TBITS, 32768u);
         w.assign(NMIX, {});
         for (auto& x : w) x.fill(W0);
@@ -93,27 +129,33 @@ struct Model {
     // One binary prediction; state kept for update().
     struct Pred {
         uint32_t* c[NIN];
-        int st[NIN + 1];
+        int32_t st[LANES];   // 0 for inputs not used, so they add nothing and their weights stay
         int nin, mix, mix2, dot1, dot2, pm, ai, aw, p1;   // p1: 12-bit probability of a 1 (1..4095)
     };
+    Pred first;                // level_costs' prediction of "a > 0", valid until the next update
+    bool has_first = false;
+    // The counters of "a > j" of the current level, found for j < nfound (level_counters);
+    // level_costs and code_level share them.
+    uint32_t* found[15][NIN];
+    uint64_t ctx0[NIN];
+    int nfound = 0, mix0 = 0, mix20 = 0;
     static int clampd(int64_t d) { return int(std::min<int64_t>(std::max<int64_t>(d, -2047), 2047)); }
+    void find(uint32_t** c, const uint64_t* ctx, int nin) {
+        uint32_t* const tt = t.data();
+        for (int i = 0; i < nin; ++i) c[i] = tt + (hash(ctx[i] * 0x9E3779B97F4A7C15ULL + uint64_t(i)) >> (64 - TBITS));
+    }
     void predict(Pred& P, const uint64_t* ctx, int nin, int mix, int actx, int mix2 = -1) {
-        const Tabs& T = tabs();
+        find(P.c, ctx, nin);
+        predict_found(P, nin, mix, actx, mix2);
+    }
+    void predict_found(Pred& P, int nin, int mix, int actx, int mix2) {   // the counters are in P.c
         P.nin = nin;
         P.mix = mix;
         P.mix2 = mix2;
-        for (int i = 0; i < nin; ++i) {
-            P.c[i] = &t[hash(ctx[i] * 0x9E3779B97F4A7C15ULL + uint64_t(i)) >> (64 - TBITS)];
-            const int p12 = std::min(std::max(int(*P.c[i] & 0xffff) >> 4, 1), 4095);
-            P.st[i] = T.st[p12];
-        }
-        P.st[nin] = BIAS;
-        auto dotw = [&](int m) {
-            const auto& ww = w[size_t(m)];
-            int64_t d = int64_t(ww[size_t(NIN)]) * BIAS;
-            for (int i = 0; i < nin; ++i) d += int64_t(ww[size_t(i)]) * P.st[i];
-            return d >> 16;
-        };
+        for (int i = 0; i < nin; ++i) P.st[i] = T.st[(*P.c[i] & 0xffff) >> 4];   // st[0] = st[1]
+        for (int i = nin; i < LANES; ++i) P.st[i] = 0;
+        P.st[NIN] = BIAS;
+        auto dotw = [&](int m) { return dot_lanes(w[size_t(m)].data(), P.st) >> 16; };
         const int64_t d1 = dotw(mix);
         P.dot1 = clampd(d1);
         int dot = P.dot1;
@@ -135,17 +177,8 @@ struct Model {
         }
     }
     void update(const Pred& P, int y) {
-        const Tabs& T = tabs();
-        auto train = [&](int m, int dot) {
-            const int err = (y << 12) - squash(dot);
-            auto& ww = w[size_t(m)];
-            auto upd = [&](int32_t& x, int st) {
-                const int64_t v = int64_t(x) + ((int64_t(err) * st * LR) >> 16);
-                x = int32_t(std::min<int64_t>(std::max<int64_t>(v, -(int64_t(1) << 24)), int64_t(1) << 24));
-            };
-            for (int i = 0; i < P.nin; ++i) upd(ww[size_t(i)], P.st[i]);
-            upd(ww[size_t(NIN)], BIAS);
-        };
+        has_first = false;
+        auto train = [&](int m, int dot) { train_lanes(w[size_t(m)].data(), P.st, ((y << 12) - squash(dot)) * LR); };
         train(P.mix, P.dot1);
         if (P.mix2 >= 0) train(P.mix2, P.dot2);
         if (P.ai >= 0) {
@@ -155,12 +188,11 @@ struct Model {
             a0 = uint16_t(int(a0) + (((tgt - int(a0)) * (128 - P.aw)) >> 13));
             a1 = uint16_t(int(a1) + (((tgt - int(a1)) * P.aw) >> 13));
         }
-        for (int i = 0; i < P.nin; ++i) {
-            uint32_t& c = *P.c[i];
-            int p = int(c & 0xffff), n = int(c >> 16);
-            p += int((int64_t((y ? 65535 : 0) - p) * T.rate[n]) >> 16);
-            if (n < LIMIT) ++n;
-            c = uint32_t(p) | uint32_t(n) << 16;
+        const int64_t goal = y ? 65535 : 0;
+        for (int i = 0; i < P.nin; ++i) {   // one by one: two inputs may share a counter
+            const uint32_t c = *P.c[i], n = c >> 16;
+            const uint32_t d = uint32_t(((goal - int64_t(c & 0xffff)) * T.rate[n]) >> 16);   // p stays in 0..65535
+            *P.c[i] = c + d + (n < LIMIT ? 65536u : 0u);
         }
     }
 };
@@ -195,6 +227,29 @@ inline void mag_ctx(const Feat& f, int j, uint64_t* ctx, int& mix, int& mix2) {
         mix2 = MIX4 + 102 + ((f.ch * 12 + f.rnb) * 4 + capi(f.nz, 3)) * 4 + int(j3);
     }
 }
+// The counters c, mix and mix2 of "a > j" (mag_ctx). j goes up one by one within a level
+// (it may start at 1 if "a > 0" was predicted before).
+// j enters each context times the factors after it, and all but the first stop at j = 3.
+inline void level_counters(Model& M, const Feat& f, int j, uint32_t** c, int& mix, int& mix2) {
+    static constexpr uint64_t step[NIN] = {1344, 1024, 2048, 1024, 4096, 2048, 4608, 3072, 3072};
+    if (M.nfound == 0) mag_ctx(f, 0, M.ctx0, M.mix0, M.mix20);
+    if (j >= M.nfound) {
+        if (j <= 3) {
+            uint64_t ctx[NIN];
+            for (int i = 0; i < NIN; ++i) ctx[i] = M.ctx0[i] + uint64_t(j) * step[i];
+            M.find(M.found[j], ctx, NIN);
+        } else {
+            const uint64_t ctx = M.ctx0[0] + uint64_t(j) * step[0];
+            std::copy(M.found[3], M.found[3] + NIN, M.found[j]);
+            M.find(M.found[j], &ctx, 1);
+        }
+        M.nfound = j + 1;
+    }
+    std::copy(M.found[j], M.found[j] + NIN, c);
+    const int j3 = j < 3 ? j : 3;
+    mix = M.mix0 + j3 * 8;
+    mix2 = M.mix20 + j3;
+}
 inline void sign_ctx(const Feat& f, uint64_t* ctx, int& mix) {
     const uint64_t sb = 1000003 + uint64_t(f.si < 3 ? f.ch * 3 + f.si : 9 + f.ch) * 2 + uint64_t(f.dc);
     const uint64_t kk = uint64_t(f.si == 0 ? f.k : capi(f.u, 7) * 8 + capi(f.v, 7));
@@ -219,7 +274,8 @@ inline const std::vector<double>& cost_tab() {
 }
 
 // Estimated bits of magnitude r and of r - 1 (with sign) under the current
-// model state (no update); for rate-distortion quantisation.
+// model state (no update); for rate-distortion quantisation. Keeps the
+// prediction of "a > 0" for code_level, which comes next for the same f.
 inline void level_costs(Model& M, const Feat& f, int64_t r, bool neg, double& cr, double& cr1) {
     const auto& L = cost_tab();
     uint64_t ctx[NIN];
@@ -229,8 +285,9 @@ inline void level_costs(Model& M, const Feat& f, int64_t r, bool neg, double& cr
     cr = cr1 = 0;
     const int64_t top = std::min<int64_t>(r, 14);
     for (int j = 0; j <= top; ++j) {
-        mag_ctx(f, j, ctx, mix, mix2);
-        M.predict(P, ctx, NIN, mix, apm_of(mix), mix2);
+        level_counters(M, f, j, P.c, mix, mix2);
+        M.predict_found(P, NIN, mix, apm_of(mix), mix2);
+        if (j == 0) { M.first = P; M.has_first = true; }
         const double one = L[size_t(P.p1)], zero = L[size_t(4096 - P.p1)];
         if (j == r - 1) cr1 = pre + zero;
         if (j == r) cr = pre + zero;
@@ -262,13 +319,18 @@ int64_t code_level(Model& M, IO& io, const Feat& f, int64_t v) {
     const int64_t a_in = iabs(v);
     int64_t a = 0;
     for (int j = 0; j < 15; ++j) {
-        mag_ctx(f, j, ctx, mix, mix2);
-        M.predict(P, ctx, NIN, mix, apm_of(mix), mix2);
-        const int y = io.bit(P.p1, IO::DEC ? 0 : int(a_in > j));
-        M.update(P, y);
+        const bool have = j == 0 && M.has_first;
+        if (!have) {
+            level_counters(M, f, j, P.c, mix, mix2);
+            M.predict_found(P, NIN, mix, apm_of(mix), mix2);
+        }
+        const Model::Pred& Q = have ? M.first : P;
+        const int y = io.bit(Q.p1, IO::DEC ? 0 : int(a_in > j));
+        M.update(Q, y);
         if (!y) break;
         a = j + 1;
     }
+    M.nfound = 0;
     if (a == 15) {   // Exp-Golomb of a - 15
         if (IO::DEC) {
             int n = 0;
@@ -294,9 +356,9 @@ int64_t code_level(Model& M, IO& io, const Feat& f, int64_t v) {
 
 struct SizeTab {
     int n;
-    std::vector<int> band, u, v, zpos;   // zpos: zigzag index of (u, v) at v * n + u
+    std::vector<int> band, u, v, zpos, d32;   // zpos: zigzag index of (u, v) at v * n + u; d32: (u + v) * 32 / n
     std::vector<std::array<int, 3>> nb;
-    explicit SizeTab(int n_) : n(n_), band(size_t(n_ * n_)), u(size_t(n_ * n_)), v(size_t(n_ * n_)), nb(size_t(n_ * n_)) {
+    explicit SizeTab(int n_) : n(n_), band(size_t(n_ * n_)), u(size_t(n_ * n_)), v(size_t(n_ * n_)), d32(size_t(n_ * n_)), nb(size_t(n_ * n_)) {
         std::vector<int> zz(size_t(n * n));
         for (int i = 0; i < n * n; ++i) zz[size_t(i)] = i;
         std::stable_sort(zz.begin(), zz.end(), [&](int a, int b) {
@@ -309,6 +371,7 @@ struct SizeTab {
             const int uu = zz[size_t(k)] % n, vv = zz[size_t(k)] / n, s = (uu + vv) * 8;
             u[size_t(k)] = uu;
             v[size_t(k)] = vv;
+            d32[size_t(k)] = (uu + vv) * 32 / n;
             band[size_t(k)] = s == 0 ? 0 : s <= 2 * n ? 1 : s <= 6 * n ? 2 : 3;
             const int d[3][2] = {{1, 0}, {0, 1}, {1, 1}};
             for (int j = 0; j < 3; ++j)
@@ -321,6 +384,23 @@ inline const SizeTab& size_tab(int i) {
     return i == 0 ? s8 : i == 1 ? s16 : i == 2 ? s32 : s4;
 }
 inline int size_index(int n) { return n == 8 ? 0 : n == 16 ? 1 : n == 32 ? 2 : 3; }
+// same_freq(si, sm)[k]: where a leaf of size sm has the frequency of coefficient k of a leaf
+// of size si, or -1 (beyond its highest).
+inline const int* same_freq(int si, int sm) {
+    static const std::array<std::vector<int>, 16> t = [] {
+        std::array<std::vector<int>, 16> r;
+        for (int a = 0; a < 4; ++a)
+            for (int b = 0; b < 4; ++b) {
+                const SizeTab &A = size_tab(a), &B = size_tab(b);
+                for (int k = 0; k < A.n * A.n; ++k) {
+                    const int u = A.u[size_t(k)] * B.n / A.n, v = A.v[size_t(k)] * B.n / A.n;
+                    r[size_t(a * 4 + b)].push_back(u >= B.n || v >= B.n ? -1 : B.zpos[size_t(v * B.n + u)]);
+                }
+            }
+        return r;
+    }();
+    return t[size_t(si * 4 + sm)].data();
+}
 
 // GSRB / GSRC partition: per node of 32, 16 and 8 pixels (depth first, Z
 // order) one "split" bit, an adaptive bit under (level, how many of the
@@ -357,18 +437,43 @@ void part_walk(IO& io, int32_t* sizes, int64_t bh, int64_t bw, int cs) {
         for (int64_t ax = 0; ax < bw; ax += a) node(node, ay, ax, 32, 0);
 }
 
+// Encoder: give up once the score so far passes *limit (GSH1's search has a better file).
+// Score: *own (what the rest of the file costs) + squared error + k * bytes; it only grows,
+// so a part that is stopped could not have won. limit and own may change during the call.
+struct Stop {
+    const volatile double* limit;
+    const volatile double* own;
+    double k;
+    const std::vector<uint8_t>* out;   // the coder's bytes so far
+    bool passed(int64_t sse = 0) const {
+        return *own + double(sse) + k * double(out->size()) > *limit * (1 + 1e-9);
+    }
+};
+
 // One channel, leaf by leaf in the GSR5..GSR8 order (gsimg/tree.leaves).
 // q: this channel's levels in coding order (read by the encoder, written by
 // both); qy / qco: the luma / Co levels (nullptr for luma / for Co). mag
 // (out): per-cell AC magnitude; lmag: luma's (chroma only).
 // LevelFn(Feat, idx, offset) -> the level to code (encoder; ignored by the decoder).
+// stop (encoder, optional): see Stop; checked once per row of 32x32 areas, by the bytes
+// alone. Returns false if stopped.
 template <class IO, class LevelFn>
-void walk(Model& M, IO& io, int dcpred, int ch, int64_t* q, const int64_t* qy, const int64_t* qco, const int32_t* sizes,
-          int64_t bh, int64_t bw, int32_t* mag, const int32_t* lmag, LevelFn level, int cs = 8) {
+bool walk(Model& M, IO& io, int dcpred, int ch, int64_t* q, const int64_t* qy, const int64_t* qco, const int32_t* sizes,
+          int64_t bh, int64_t bw, int32_t* mag, const int32_t* lmag, LevelFn level, int cs = 8, const Stop* stop = nullptr) {
     M.reset();
     const size_t nc = size_t(bh * bw);
     std::vector<int64_t> start(nc, 0), map32(nc, 0), dres(nc, 0);
     std::vector<int> ldiag(nc, -1);
+    std::vector<uint8_t> some(nc, 0);   // the leaf here has a nonzero level
+    // Leaves with only zeros around them (left, above, in the channels before) repeat the
+    // same contexts until their own first nonzero level: per leaf size, the counters and
+    // weight sets of "a > 0" for the last such surroundings, found as far as k = have.
+    struct Quiet {
+        int64_t araw = -1;
+        int dnb = 0, dl = 0, have = 0;
+        struct At { uint32_t* c[NIN]; int mix, mix2; };
+        std::vector<At> at;
+    } quiet[4];
     int64_t pos = 0;
     auto sg = [](int64_t x) { return x > 0 ? 1 : x < 0 ? 2 : 0; };
     auto rel = [](int d, int dd) {
@@ -398,8 +503,13 @@ void walk(Model& M, IO& io, int dcpred, int ch, int64_t* q, const int64_t* qy, c
         const bool hl = cx > 0, hu = cy > 0;
         const bool sl = hl && sizes[cell - 1] == n, su = hu && sizes[cell - bw] == n;
         int64_t* blk = q + pos;
-        const int64_t* lq = sl ? q + start[size_t(cell - 1)] : nullptr;
-        const int64_t* uq = su ? q + start[size_t(cell - bw)] : nullptr;
+        // Leaves without a nonzero level count as absent here: they would only add zeros.
+        const bool vl = hl && some[size_t(cell - 1)], vu = hu && some[size_t(cell - bw)];
+        const int64_t* lq = sl && vl ? q + start[size_t(cell - 1)] : nullptr;
+        const int64_t* uq = su && vu ? q + start[size_t(cell - bw)] : nullptr;
+        const int64_t* fq[2] = {vl ? q + start[size_t(cell - 1)] : nullptr, vu ? q + start[size_t(cell - bw)] : nullptr};
+        const int* fk[2] = {vl ? same_freq(si, size_index(sizes[cell - 1])) : nullptr,
+                            vu ? same_freq(si, size_index(sizes[cell - bw])) : nullptr};
         int dnb = -1;
         if (hl) dnb = std::max(dnb, ldiag[size_t(cell - 1)]);
         if (hu) dnb = std::max(dnb, ldiag[size_t(cell - bw)]);
@@ -407,14 +517,46 @@ void walk(Model& M, IO& io, int dcpred, int ch, int64_t* q, const int64_t* qy, c
         int dl = -2;
         if (qy) {
             dl = -1;
-            for (int k = 0; k < n * n; ++k)
-                if (qy[pos + k]) dl = (T.u[size_t(k)] + T.v[size_t(k)]) * 32 / n;
+            for (int k = n * n - 1; k >= 0; --k)
+                if (qy[pos + k]) { dl = T.d32[size_t(k)]; break; }
         }
-        int nz = 0;
+        bool calm = !vl && !vu && dl < 0;
+        if (calm && qco) calm = std::all_of(qco + pos, qco + pos + n * n, [](int64_t x) { return x == 0; });
+        Quiet& qt = quiet[si];
+        if (calm && (qt.araw != araw || qt.dnb != dnb || qt.dl != dl)) {
+            qt.araw = araw; qt.dnb = dnb; qt.dl = dl; qt.have = 0;
+            qt.at.resize(size_t(n * n));
+        }
+        int nz = 0, dd = -1;
         for (int k = 0; k < n * n; ++k) {
-            const int d32 = (T.u[size_t(k)] + T.v[size_t(k)]) * 32 / n;
-            f.rnb = rel(d32, dnb); f.rl = rel(d32, dl);
+            if (T.d32[size_t(k)] != dd) {
+                dd = T.d32[size_t(k)];
+                f.rnb = rel(dd, dnb); f.rl = rel(dd, dl);
+            }
             f.k = k; f.u = T.u[size_t(k)]; f.v = T.v[size_t(k)]; f.band = T.band[size_t(k)]; f.nz = nz;
+            if (calm && nz == 0 && !(dcpred && k == 0)) {   // every other feature is zero
+                f.dc = 0;
+                f.luma = qy ? 0 : -1;
+                f.co = qco ? 0 : -1;
+                f.sgy = f.sgc = f.sgl = f.sgu = f.sgil = f.sgiu = 0;
+                f.s = f.sin = f.nbr = f.l1 = f.u1 = f.nbx = 0;
+                const int64_t v = level(f, pos + k, 0);   // may predict "a > 0" itself
+                if (!M.has_first) {
+                    typename Quiet::At& at = qt.at[size_t(k)];
+                    if (k >= qt.have) {   // k = 0 is skipped under dcpred, and never asked for
+                        uint64_t ctx[NIN];
+                        mag_ctx(f, 0, ctx, at.mix, at.mix2);
+                        M.find(at.c, ctx, NIN);
+                        if (k == qt.have || (dcpred && k == 1 && qt.have == 0)) qt.have = k + 1;
+                    }
+                    std::copy(at.c, at.c + NIN, M.first.c);
+                    M.predict_found(M.first, NIN, at.mix, apm_of(at.mix), at.mix2);
+                    M.has_first = true;
+                }
+                blk[k] = code_level(M, io, f, v);
+                if (blk[k]) ++nz;
+                continue;
+            }
             f.luma = qy ? iabs(qy[pos + k]) : -1;
             f.co = qco ? iabs(qco[pos + k]) : -1;
             f.sgy = qy ? sg(qy[pos + k]) : 0;
@@ -449,14 +591,8 @@ void walk(Model& M, IO& io, int dcpred, int ch, int64_t* q, const int64_t* qy, c
             f.dc = 0;
             f.nbr = (lq ? iabs(lq[k]) : 0) + (uq ? iabs(uq[k]) : 0);
             f.nbx = 0;   // the same frequency in the left / upper leaf, whatever its size
-            for (int side = 0; side < 2; ++side) {
-                if (!(side ? hu : hl)) continue;
-                const int64_t nc2 = side ? cell - bw : cell - 1;
-                const int m = sizes[nc2], uu = f.u * m / n, vv = f.v * m / n;
-                if (uu >= m || vv >= m) continue;
-                const SizeTab& T2 = size_tab(size_index(m));
-                f.nbx += iabs(q[start[size_t(nc2)] + T2.zpos[size_t(vv * m + uu)]]);
-            }
+            for (int side = 0; side < 2; ++side)
+                if (fq[side] && fk[side][k] >= 0) f.nbx += iabs(fq[side][fk[side][k]]);
             f.sin = 0;
             for (int j = 0; j < 3; ++j)
                 if (T.nb[size_t(k)][size_t(j)] >= 0) f.sin += iabs(blk[T.nb[size_t(k)][size_t(j)]]);
@@ -468,16 +604,18 @@ void walk(Model& M, IO& io, int dcpred, int ch, int64_t* q, const int64_t* qy, c
         }
         int64_t sa = 0;
         int ld = -1;
-        for (int k = 1; k < n * n; ++k) {
-            sa += iabs(blk[k]);
-            if (blk[k]) ld = (T.u[size_t(k)] + T.v[size_t(k)]) * 32 / n;
-        }
+        if (nz)
+            for (int k = 1; k < n * n; ++k) {
+                sa += iabs(blk[k]);
+                if (blk[k]) ld = T.d32[size_t(k)];
+            }
         const int32_t cm = int32_t(std::min<int64_t>(sa * 64 / (int64_t(n) * n), int64_t(1) << 30));
         for (int64_t y = 0; y < c; ++y)
             for (int64_t x = 0; x < c; ++x) {
                 start[size_t(cell + y * bw + x)] = pos;
                 mag[cell + y * bw + x] = cm;
                 ldiag[size_t(cell + y * bw + x)] = ld;
+                some[size_t(cell + y * bw + x)] = nz > 0;
             }
         pos += int64_t(n) * n;
     };
@@ -487,7 +625,10 @@ void walk(Model& M, IO& io, int dcpred, int ch, int64_t* q, const int64_t* qy, c
         for (int qd = 0; qd < 4; ++qd) self(self, y + (qd / 2) * h, x + (qd % 2) * h, n / 2);
     };
     const int64_t a = 32 / cs;
-    for (int64_t ay = 0; ay < bh; ay += a)
+    for (int64_t ay = 0; ay < bh; ay += a) {
+        if (stop && stop->passed()) return false;
         for (int64_t ax = 0; ax < bw; ax += a) node(node, ay, ax, 32);
+    }
+    return true;
 }
 }  // namespace gsmix

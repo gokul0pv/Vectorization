@@ -10,6 +10,7 @@
 
 #include "../native/cpp/mix.hpp"   // GSR9 / GSRA coefficient coder (shared with the C++ decoder)
 #include "../native/cpp/pal.hpp"   // GSP1 colour-index coder (shared with the C++ decoder)
+#include "../native/cpp/tree_enc.hpp"   // DCTs, partition cost and decoded picture (encoder only)
 
 namespace {
 constexpr uint64_t FULL = 1ull << 32, HALF = 1ull << 31, QUARTER = 1ull << 30, MASK = FULL - 1;
@@ -43,6 +44,14 @@ struct Model {
     }
 };
 
+// v * rng / total, rounded down (v <= total, rng <= 2^32). The mixing coders always use
+// total 4096; the 128-bit division is only needed from 2^31 up.
+inline uint64_t scale(uint64_t v, uint64_t rng, uint64_t total) {
+    if (total == 4096) return v * rng >> 12;
+    if (total < (1ull << 31)) return v * rng / total;
+    return uint64_t((unsigned __int128)v * rng / total);
+}
+
 struct Enc {
     uint64_t low = 0, high = MASK, under = 0;
     std::vector<uint8_t> bytes;
@@ -54,8 +63,8 @@ struct Enc {
     }
     void code(uint64_t lo, uint64_t hi, uint64_t total) {
         uint64_t rng = high - low + 1;
-        high = low + (unsigned __int128)hi * rng / total - 1;
-        low = low + (unsigned __int128)lo * rng / total;
+        high = low + scale(hi, rng, total) - 1;
+        low = low + scale(lo, rng, total);
         while (((low ^ high) & HALF) == 0) {
             unsigned b = unsigned(low >> 31);
             bit(b);
@@ -115,8 +124,8 @@ struct Dec {
     }
     void narrow(uint64_t lo, uint64_t hi, uint64_t total) {
         uint64_t rng = high - low + 1;
-        high = low + (unsigned __int128)hi * rng / total - 1;
-        low = low + (unsigned __int128)lo * rng / total;
+        high = low + scale(hi, rng, total) - 1;
+        low = low + scale(lo, rng, total);
         while (((low ^ high) & HALF) == 0) {
             code_ = ((code_ << 1) & MASK) | rb();
             low = (low << 1) & MASK;
@@ -130,6 +139,7 @@ struct Dec {
     }
     uint64_t value(uint64_t total) {
         uint64_t rng = high - low + 1;
+        if (total < (1ull << 31)) return ((code_ - low + 1) * total - 1) / rng;
         return uint64_t(((unsigned __int128)(code_ - low + 1) * total - 1) / rng);
     }
     int64_t sym(Model& m) {
@@ -688,6 +698,38 @@ __declspec(dllexport) void rc9_put_rdo(void* e, int dcpred, int ch, const double
 
 // ---- GSRB / GSRC: as GSR9 / GSRA with 4x4 leaves (cell size cs = 4) ----
 extern "C" {
+// Encoder, partition choice (gsimg/tree.py _est_bits): the ideal adaptive code length of
+// each level of q (nb blocks of nn levels, zigzag order, bw blocks per row), context =
+// band x nonzeros so far (0, 1, 2+) x left + upper block's level (0, 1, 2+); levels from
+// 15 up add an Exp-Golomb code, nonzero ones a sign bit. inc: weight of one occurrence.
+// To go on below an earlier call: state (36 x 17, zeros at first) keeps the counts, above is
+// the last row of blocks before q (null: none).
+__declspec(dllexport) void est_bits(const int64_t* q, int64_t nb, int64_t nn, int64_t bw, const int64_t* band, double inc,
+                                    double* out, int64_t* state, const int64_t* above) {
+    int64_t (*seen)[17] = reinterpret_cast<int64_t (*)[17]>(state);   // the last one of a row: the total
+    for (int64_t b = 0; b < nb; ++b) {
+        const int64_t* c = q + b * nn;
+        const int64_t* l = b % bw ? c - nn : nullptr;
+        const int64_t* u = b >= bw ? c - bw * nn : above ? above + b * nn : nullptr;
+        int nz = 0;
+        for (int64_t i = 0; i < nn; ++i) {
+            const int64_t m = gsmix::iabs(c[i]);
+            const int64_t lu = (l ? gsmix::iabs(l[i]) : 0) + (u ? gsmix::iabs(u[i]) : 0);
+            const size_t ctx = size_t((band[i] * 3 + nz) * 3 + std::min<int64_t>(lu, 2)), s = size_t(std::min<int64_t>(m, 15));
+            double bits = -std::log2((1 + inc * double(seen[ctx][s]++)) / (16 + inc * double(seen[ctx][16]++)));
+            if (m) {
+                int extra = 1;
+                if (m >= 15) {
+                    ++extra;
+                    for (int64_t x = (m - 14) >> 1; x; x >>= 1) extra += 2;
+                }
+                bits += extra;
+                if (nz < 2) ++nz;
+            }
+            out[b * nn + i] = bits;
+        }
+    }
+}
 __declspec(dllexport) void rcB_part_put(void* e, const int32_t* sizes, int64_t bh, int64_t bw, int cs) {
     EncIO io{static_cast<Enc*>(e)};
     gsmix::part_walk(io, const_cast<int32_t*>(sizes), bh, bw, cs);
@@ -705,12 +747,14 @@ __declspec(dllexport) void rcB_get(void* d, int dcpred, int ch, int64_t* q, cons
     gsmix::walk(M, io, dcpred, ch, q, qy, qco, sizes, bh, bw, mag, lmag,
                 [](const gsmix::Feat&, int64_t, int64_t) { return int64_t(0); }, cs);
 }
-__declspec(dllexport) void rcB_put_rdo(void* e, int dcpred, int ch, const double* x, int64_t* q, const int64_t* qy,
+// limit (may be null), own, k: early stop (gsmix::Stop); returns 0 if stopped, else 1.
+__declspec(dllexport) int rcB_put_rdo2(void* e, int dcpred, int ch, const double* x, int64_t* q, const int64_t* qy,
                                        const int64_t* qco, const int32_t* sizes, int64_t bh, int64_t bw, int32_t* mag,
-                                       const int32_t* lmag, double lam, int cs) {
+                                       const int32_t* lmag, double lam, int cs, const double* limit, const double* own, double k) {
     EncIO io{static_cast<Enc*>(e)};
     gsmix::Model M;
-    gsmix::walk(M, io, dcpred, ch, q, qy, qco, sizes, bh, bw, mag, lmag,
+    const gsmix::Stop stop{limit, own, k, &io.e->bytes};
+    return gsmix::walk(M, io, dcpred, ch, q, qy, qco, sizes, bh, bw, mag, lmag,
                 [&](const gsmix::Feat& f, int64_t idx, int64_t off) -> int64_t {
                     const double xv = x[idx] - double(off), ax = std::fabs(xv);
                     const int64_t r = int64_t(std::floor(ax + 0.5));
@@ -723,7 +767,7 @@ __declspec(dllexport) void rcB_put_rdo(void* e, int dcpred, int ch, const double
                         if (c1 < c0) best = r - 1;
                     }
                     return xv < 0 ? -best : best;
-                }, cs);
+                }, cs, limit ? &stop : nullptr);
 }
 }
 
@@ -735,6 +779,15 @@ __declspec(dllexport) int64_t pal_put(void* e, int64_t H, int64_t W, uint8_t* rg
     EncIO io{static_cast<Enc*>(e)};
     return gspal::walk(io, H, W, rgb, id, lam, ver, skip, cost, near, rare);
 }
+// pal_put with factors on lam for fade and edge pixels, and (limit not null) an early
+// stop, which returns -1 (gspal::walk, gsmix::Stop).
+__declspec(dllexport) int64_t pal_put3(void* e, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, double lam, int ver,
+                                         const uint8_t* skip, float* cost, int near, int rare, double fade, double edge,
+                                         const double* limit, const double* own, double k) {
+    EncIO io{static_cast<Enc*>(e)};
+    const gsmix::Stop stop{limit, own, k, &io.e->bytes};
+    return gspal::walk(io, H, W, rgb, id, lam, ver, skip, cost, near, rare, fade, edge, limit ? &stop : nullptr);
+}
 __declspec(dllexport) int64_t pal_get(void* d, int64_t H, int64_t W, uint8_t* rgb, int32_t* id, int ver,
                                         const uint8_t* skip, int near) {
     DecIO io{static_cast<Dec*>(d)};
@@ -744,7 +797,7 @@ __declspec(dllexport) int64_t pal_get(void* d, int64_t H, int64_t W, uint8_t* rg
 
 // ---- per-coefficient bit costs (encoder only, GSH1's tile choice) ----
 extern "C" {
-// As rcB_put_rdo; bits (out, coding order) gets the bits spent on each
+// As rcB_put_rdo2; bits (out, coding order) gets the bits spent on each
 // coefficient: everything coded between one level() call and the next.
 __declspec(dllexport) void rcB_put_rdo_cost(void* e, int dcpred, int ch, const double* x, int64_t* q, const int64_t* qy,
                                             const int64_t* qco, const int32_t* sizes, int64_t bh, int64_t bw, int32_t* mag,
@@ -772,5 +825,127 @@ __declspec(dllexport) void rcB_put_rdo_cost(void* e, int dcpred, int ch, const d
                     return xv < 0 ? -best : best;
                 }, cs);
     if (last >= 0) bits[last] += io.bits - mark;
+}
+}
+
+// ---- loop filter, encoder side (gsimg/loopf.py; the decoder is native/cpp/loopf.hpp) ----
+namespace {
+constexpr int LF_NT = 12, LF_NC = 6;
+constexpr int LF_OFFS[LF_NT][2] = {{0, 1}, {0, 2}, {0, 3}, {1, -2}, {1, -1}, {1, 0}, {1, 1}, {1, 2}, {2, -1}, {2, 0}, {2, 1}, {3, 0}};
+
+inline bool some(const int16_t* f) {   // is any of the 12 not 0
+    uint64_t a[3];
+    std::memcpy(a, f, sizeof a);
+    return (a[0] | a[1] | a[2]) != 0;
+}
+// One channel of an H x W x 3 picture with a 3 pixel border (edge pixels repeated),
+// read row by row as clipped symmetric differences (loopf.feats).
+struct LoopRows {
+    int64_t H, W, w;
+    std::vector<int16_t> p;
+    std::vector<int16_t> d, f;   // 12 x W and W x 12
+    LoopRows(const uint8_t* rec, int64_t H_, int64_t W_, int ch)
+        : H(H_), W(W_), w(W_ + 6), p(size_t((H_ + 6) * (W_ + 6))), d(size_t(W_ * LF_NT)), f(size_t(W_ * LF_NT)) {
+        for (int64_t y = 0; y < H + 6; ++y) {
+            const uint8_t* s = rec + std::min(std::max<int64_t>(y - 3, 0), H - 1) * W * 3 + ch;
+            for (int64_t x = 0; x < w; ++x) p[size_t(y * w + x)] = s[std::min(std::max<int64_t>(x - 3, 0), W - 1) * 3];
+        }
+    }
+    const int16_t* at(int64_t y) const { return p.data() + (y + 3) * w + 3; }
+    const int16_t* row(int64_t y, int c) {
+        const int16_t* v = at(y);
+        const int16_t lo = int16_t(-c), hi = int16_t(c);
+        for (int j = 0; j < LF_NT; ++j) {
+            const int64_t o = LF_OFFS[j][0] * w + LF_OFFS[j][1];
+            const int16_t *a = v + o, *b = v - o;
+            int16_t* out = d.data() + j * W;
+            for (int64_t x = 0; x < W; ++x) {
+                const int16_t da = int16_t(a[x] - v[x]), db = int16_t(b[x] - v[x]);
+                out[x] = int16_t(std::min(std::max(da, lo), hi) + std::min(std::max(db, lo), hi));
+            }
+        }
+        for (int64_t x = 0; x < W; ++x)
+            for (int j = 0; j < LF_NT; ++j) f[size_t(x * LF_NT + j)] = d[size_t(j * W + x)];
+        return f.data();
+    }
+};
+}
+
+extern "C" {
+// Per class of cls: the number of pixels, G = sum of f f' (12 x 12) and r = sum of
+// f (img - rec), over channel ch, with differences clipped to +-c.
+__declspec(dllexport) void loopf_sums(const uint8_t* rec, const uint8_t* img, const uint8_t* cls, int64_t H, int64_t W, int ch,
+                                      int c, int64_t* n, int64_t* G, int64_t* r) {
+    LoopRows rows(rec, H, W, ch);
+    struct Part { int32_t g[LF_NT][LF_NT], r[LF_NT], n; };   // 32-bit sums, emptied before they can overflow
+    Part part[LF_NC] = {};
+    auto empty = [&](int k) {
+        Part& q = part[k];
+        n[k] += q.n;
+        for (int i = 0; i < LF_NT; ++i) {
+            r[k * LF_NT + i] += q.r[i];
+            for (int j = 0; j < LF_NT; ++j) G[(k * LF_NT + i) * LF_NT + j] += q.g[i][j];
+        }
+        q = Part{};
+    };
+    for (int64_t y = 0; y < H; ++y) {
+        const int16_t *f = rows.row(y, c), *v = rows.at(y);
+        const uint8_t *t = img + y * W * 3 + ch, *k = cls + y * W;
+        for (int64_t x = 0; x < W; ++x, f += LF_NT) {
+            Part& q = part[k[x]];
+            if (!some(f)) { ++n[k[x]]; continue; }   // flat: adds nothing to the sums
+            const int16_t e = int16_t(t[x * 3] - v[x]);
+            for (int i = 0; i < LF_NT; ++i) {
+                const int16_t fi = f[i];
+                for (int j = 0; j < LF_NT; ++j) q.g[i][j] += int32_t(fi) * f[j];
+            }
+            for (int j = 0; j < LF_NT; ++j) q.r[j] += int32_t(e) * f[j];
+            if (++q.n == 8192) empty(k[x]);   // 8192 * 510^2 < 2^31
+        }
+    }
+    for (int k = 0; k < LF_NC; ++k) empty(k);
+}
+// Channel ch filtered with taps (6 x 12) into out (H x W); gain (per 64 x 64 area): the
+// squared error it saves against img.
+__declspec(dllexport) void loopf_apply(const uint8_t* rec, const uint8_t* img, const uint8_t* cls, int64_t H, int64_t W, int ch,
+                                       int c, const int32_t* taps, uint8_t* out, int64_t* gain) {
+    LoopRows rows(rec, H, W, ch);
+    const int64_t tw = (W + 63) / 64;
+    for (int64_t y = 0; y < H; ++y) {
+        const int16_t *f = rows.row(y, c), *v = rows.at(y);
+        const uint8_t *t = img + y * W * 3 + ch, *k = cls + y * W;
+        for (int64_t x = 0; x < W; ++x, f += LF_NT) {
+            if (!some(f)) { out[y * W + x] = uint8_t(v[x]); continue; }
+            const int32_t* w = taps + k[x] * LF_NT;
+            int32_t d = 0;   // at most 12 * 510 * 2047
+            for (int j = 0; j < LF_NT; ++j) d += w[j] * f[j];
+            const int z = std::min(std::max(v[x] + ((d + 64) >> 7), 0), 255);
+            out[y * W + x] = uint8_t(z);
+            const int e0 = t[x * 3] - v[x], e1 = t[x * 3] - z;
+            gain[y / 64 * tw + x / 64] += e0 * e0 - e1 * e1;
+        }
+    }
+}
+}
+
+// ---- transforms and partition cost of gsimg/tree.py, encoder side (native/cpp/tree_enc.hpp) ----
+// tabs: D, zz, band of the sizes 4, 8, 16, 32, as 12 pointers.
+extern "C" {
+__declspec(dllexport) void* tree_cost_new(const void* const* tabs, int n, int64_t W, const int32_t* dcs, int ndc) {
+    return new treeenc::Cost(reinterpret_cast<const treeenc::Tab*>(tabs)[treeenc::index_of(n)], n, W, dcs, ndc);
+}
+__declspec(dllexport) void tree_cost_free(void* c) { delete static_cast<treeenc::Cost*>(c); }
+__declspec(dllexport) void tree_cost_strip(void* c, const double* x, int64_t H, int64_t W, double step, double deadzone,
+                                           double inc, double* e, double* bits) {
+    static_cast<treeenc::Cost*>(c)->strip(x, H, W, step, deadzone, inc, e, bits);
+}
+__declspec(dllexport) void tree_gather(const double* x, int64_t W, const int32_t* size, int64_t bh, int64_t bw, int cs,
+                                       const void* const* tabs, double* out) {
+    treeenc::gather(x, W, size, bh, bw, cs, reinterpret_cast<const treeenc::Tab*>(tabs), out);
+}
+__declspec(dllexport) void tree_picture(const int64_t* const* q, const double* steps, const int32_t* size, int64_t bh,
+                                        int64_t bw, int cs, const void* const* tabs, int filter, const uint8_t* base,
+                                        uint8_t* out) {
+    treeenc::picture(q, steps, size, bh, bw, cs, reinterpret_cast<const treeenc::Tab*>(tabs), filter != 0, base, out);
 }
 }

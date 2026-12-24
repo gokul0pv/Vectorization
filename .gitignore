@@ -19,3 +19,6 @@ gsimg/*.dll
 # local editor / assistant settings
 .claude/
 .vscode/
+
+# macOS
+.DS_Store

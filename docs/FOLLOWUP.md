@@ -700,3 +700,166 @@ The photo "+" is the 91–98 dB near-lossless point only (it gets smaller by 0.0
 
   The poster commons_14 gains most (−5.0%; vs AVIF −0.3% → −6.6%). AVIF here is Pillow's default speed 6.
 - **Cost:** encoding about 2.2× as long (the Python fit tries 4 clips per channel); decoding adds one 7×7 pass.
+
+## Faster GSH1 encoding, and a benchmark without CUDA (23 December)
+
+**GSH1 encoder.** Same files, less work (`hybrid.encode_auto`):
+
+- The photo part depends only on the tile mask, but it was coded again for each near value and for the blend symbol. It is now coded once per mask (6 codings became 3 on qt_dashboard).
+- The two DC modes share their transforms (`tree.choose_each`), and the partition's bit estimate ranks symbols with a 16-bit radix sort in place of one sort per context.
+- The loop filter's features are int16, and area sums use `reduceat` in place of `np.add.at`.
+- `workers=N` codes the candidates in threads. The default stays 1, because the experiments already run one process per core. `pal.py` kept its tile mask in a module global, which was not safe with threads; it is now local.
+
+**26/26 outputs identical** to the previous encoder: the 18 test screenshots at step 5, and 4 open-picture crops at steps 1.2 and 14. Seconds per picture at step 5 (Apple M2, best of 2, other programs running):
+
+| Picture | Before | 1 thread | 4 threads |
+|---|---|---|---|
+| qt_code | 5.3 | 4.4 | **2.4** |
+| qt_dashboard (18% photo tiles) | 14.6 | 7.0 | **3.1** |
+| web_article | 7.6 | 6.3 | **3.0** |
+
+Not measured: large screenshots, and the Windows PC. `test_encode_auto.py` compares the search with a plain loop that codes every candidate from scratch.
+
+**bench.py without CUDA.** `--device auto|cuda|cpu|mps`, `--quick` and `--sq-iters A,B`. MPS has no float64, so with `mps` only the fit runs there. The CUDA path keeps its cache and file names, but was not run after this change (no NVIDIA GPU on the Mac).
+
+**Bug fixed:** a picture with boxes but no repeated shapes could not be saved with `--symbols`, on any device, because an empty symbol layer was written. Such files now leave the layer out (`sq.SQ`).
+
+## Fades: a higher λ where errors do not spread (23 December)
+
+**Test set.** The two weak private shots are not on the Mac, so `tools/make_fades.py` draws eight fade-heavy screens with headless Chrome (`testimgs/fades/`: glossy logos, shaded toolbars, text over gradients, soft shadows). Four chose the settings, four were kept for checking.
+
+**What was wrong.** Lossy GSP picks the cheapest option pixel by pixel with one λ. A wrong colour on a flat pixel is then repeated by its neighbours, so one saving costs many pixels: streaks in gradients, a tint on white. A wrong colour on an edge pixel goes nowhere.
+
+**Kept**, encoder only, no format change:
+
+- λ is multiplied by 3 on fade pixels (1 to 6 levels from the nearer of W and N in the original) and by 6 on edge pixels (`pal.FADE_LAM`, `pal.EDGE_LAM`; `pal_put2`). `fade=1, edge=1` gives the previous files byte for byte (30/30).
+- `hybrid.K_LAM` 0.015 → 0.0075, so a step gives about the same quality as before.
+- If photo tiles win the mask search, an all-flat file at λ/2 and λ/4 is tried too, kept if J is lower and the file is not bigger (`hybrid.PICK_FINER`). Before, some low-quality steps gave files both bigger and worse than a higher-quality step (weather: 8.6 KB at 47.6 dB at step 10, 5.6 KB at 51.3 dB at step 5).
+
+| BD-rate against the previous encoder | Tuning pictures | Held-out pictures |
+|---|---|---|
+| GSP alone (`exp_fade_lam.py`, 6 λ) | −9.3% (8/8) | **−9.8%** (14/17; worst mpl_heatmap +2.5%) |
+
+| GSH1, full search, steps 2.4 / 5 / 10 / 20, every file decoded | |
+|---|---|
+| 8 fade screens | **−5.1%** (8/8, −2.0 to −11.1%) |
+| 6 other screens (ui2, chart, qt_doc, qt_settings, ct_code, web_dashboard) | **−8.1%** (6/6, −2.3 to −12.7%) |
+| 3 photo crops | 11 of 12 files identical |
+
+The twelfth photo file (commons_14, step 2.4) went from 92 to 76 dB at 0.6% fewer bytes. Its BD-rate reads +24%, which is the empty 46 to 92 dB gap being interpolated (see 17 December). Against AVIF, over the quality range all curves share, seven fade screens go from −45% to −53% on average; weather has no shared range. Encoding takes slightly less CPU time on screens.
+
+**The trade.** At equal size, edge pixels lose 2 to 3 dB on hero and toolbar and flat areas gain 2 to 3 dB. In crops the text looks the same and the gradient streaks are gone. Looked at on three pictures only.
+
+**Tried and dropped:** coding a seen colour as a residual when that is cheaper than its index (−3 to +5% with ids kept, much worse without); searching more λ values for the lowest J (J −15%, but +1% BD-rate: it only moves along the curve).
+
+**Not done:** the private screenshots, Kodak, and the README tables were not measured again. `gsimg/ac_native.dll` must be rebuilt on every machine (`pal.py` says so if it is old).
+
+## Edge pixels on fades: four ideas, none kept (23 December)
+
+Prototypes in a scratch copy of `pal.hpp`; nothing in the coder changed. BD-rate, lossy, against the current encoder. "Tuning" and "held-out" are the picture lists of `exp_fade_lam.py`.
+
+| Idea | GSP alone | Full GSH1 search |
+|---|---|---|
+| Blend a neighbour colour with the predicted gradient background (W + N − NW, or the row above moved by this row's step) | 4 fade screens: +2.3% / +1.5% against GSP2, no better than GSP6 as it is (+1.8%) | not run |
+| Alpha in 1/32 instead of 1/16 | same 4 screens: +0.8% against GSP2 | not run |
+| Blend symbol pays 3 extra bits when it adds a colour to the list | tuning: GSP6 against GSP2 goes from +3.4% to −2.0%; held-out: from +2.3% to +0.1% | tried next to the current GSP6: held-out −0.43% → −0.61% |
+| Fade class 1-2 levels instead of 1-6 (3-6 levels then count as edge, λ × 6) | tuning −0.9%, held-out −0.4% (13/17) | 8 fade screens −0.4% (6/8, cards +1.5%), 6 other screens +0.2% (1/6) |
+
+- **The gradient background is not the problem.** The nearest two-neighbour blend is already as close as the blend with a predicted background (median L1 error 6.0 against 6.1 on hero, 5.2 against 5.8 on logo).
+- **Why GSP6 alone is worse than GSP2 on some screens:** the choice is made pixel by pixel and does not see that a blend adds a colour, which makes later indexes longer. The 3-bit charge fixes most of that. Inside GSH1 it hardly shows, because the search already drops GSP6 where it loses, and it costs one more coding of the flat part. Worth adding if GSP6 is ever used without the search.
+- **GSP gains do not carry over to GSH1 one to one:** the search has other options where the plain coder was weak. Check encoder changes with `hybrid.encode_auto` before keeping them.
+- Also tried on the tuning pictures: a charge on new colours (web_article up to +12%), and other factors for edges above 16 and 64 levels (within ±0.6% on average).
+
+## Faster GSH1 encoding, second round (23 December)
+
+Same files, less work. Against commit 808a43e: 54 of 54 files byte-identical (27 pictures, steps 5 and 16), each decoded and checked.
+
+Measured in instructions, one thread, step 5, because other programs were using the CPU and times swung 2 to 4 times:
+
+| Pictures | Before (10⁹) | After (10⁹) | Factor |
+|---|---|---|---|
+| 14 real screenshots | 1203 | 339 | 3.6 (1.7 to 4.6) |
+| 8 fade screens | 401 | 212 | 1.9 (1.7 to 2.2) |
+| 5 others (4 drawings, the ribbons sample) | 123 | 40 | 3.1 (1.9 to 5.1) |
+| 1920 × 1080 mosaic of the real screenshots | 472 | 106 | 4.5 (62 → 15 s of CPU time, peak memory 891 → 384 MB) |
+
+- **Lossy colour-index coder** (`pal.hpp`): every option for a pixel also pays the "no" of the neighbours before it. Once λ times those bits reaches the best score so far, no later option can win, so the rest is not priced. On flat areas that is after the first neighbour. The first prediction is then used again for the coding.
+- **Parts that cannot win are given up** (`gsmix::Stop`, checked once per row): the flat part by its score so far, the photo part by its bytes, each with the score of the other part once that is known. Text screens gain most: as all photo they need 4 to 8 times the best score in bytes alone.
+- **Order of the candidates** (`encode_auto`): all photo and none first, the likelier one before the other; then the masks between, starting with the part that is likelier to be stopped. Ties still go to the first mask of the old order.
+- **Mixing model** (`mix.hpp`): loops over a fixed 12 inputs in 32-bit integers. (Clang did not vectorise them after all; see the third round.) The decoder uses the same code.
+- **Partition choice** (`tree._est_bits`): native (`est_bits`), exactly equal to the numpy version.
+- **Loop filter fit** (`loopf._fit_channel`): the error saved is computed from the sums of products, not from the pixels again.
+
+`test_encode_auto.py` checks that the search picks the same file with and without the early stops. Pictures where photo tiles win gain least (`qt_dashboard` 1.7): there `tree.put` and the loop filter are now most of the work.
+
+Not measured: the Windows PC. `gsimg/ac_native.dll` must be rebuilt on every machine.
+
+## Faster GSH1 encoding, third round, and 3838 × 2070 (23 December)
+
+Same files, less work. Against commit 1424455: 66 of 66 files byte-identical (27 pictures at steps 5 and 16, 4 photo crops at steps 1.2, 5 and 14), each decoded and checked, with the NEON code and with the plain loops that other machines use (`-DGSMIX_SCALAR`).
+
+Instructions, one thread, step 5:
+
+| Pictures | Before (10⁹) | After (10⁹) | Factor | Factor, plain loops |
+|---|---|---|---|---|
+| 14 real screenshots | 341 | 206 | 1.65 (1.21 to 2.08) | 1.49 |
+| 8 fade screens | 215 | 167 | 1.29 (1.11 to 1.52) | 1.19 |
+| 5 others (4 drawings, ribbons) | 41 | 27 | 1.49 (1.27 to 1.70) | 1.38 |
+| 4 photo crops, 3 steps | 362 | 256 | 1.42 (1.36 to 1.47) | 1.25 |
+| 3838 × 2070, screens | 668 | 384 | 1.74 | |
+| 3838 × 2070, screens and photos | 1387 | 894 | 1.55 | |
+
+**3838 × 2070** (`experiments/exp_big.py`: the real screenshots repeated; `mixed` has a photo in every third place). Another project was being built at the time, so the seconds are too high and only a guide:
+
+| Picture | Workers | Wall-clock s | CPU s | Peak memory, MB |
+|---|---|---|---|---|
+| screens | 1 | 95 | 67 | 1190 |
+| screens | 4 | 36 | 67 | 1411 |
+| mixed | 1 | 138 | 121 | 1158 |
+| mixed | 4 | 72 | 184 | 1562 |
+
+The old encoder, before the build started: 73 s (screens) and 154 s (mixed) with 1 worker, peak 1709 and 1679 MB.
+
+- **Mixing model** (`mix.hpp`): the sum and the weight update are written with NEON; the compiler had left them as scalar code.
+- **Coefficient walk:** neighbour blocks with only zeros are left out, and in empty surroundings the counters found for the last such block are used again (a coefficient there costs half). The rate estimate and the coding share the counters they look up.
+- **Colour-index walk** (`pal.hpp`): what depends only on the ids around a pixel is kept while they do not change; the counters of the neighbour questions are cached by surroundings.
+- **Loop filter fit** (`loopf.py`): sums and filtering are native. The sums are whole numbers, so the taps are the same. The numpy decoder is unchanged, so each decode checks the native code.
+- **Hopeless photo parts** (`resid._partitions`): the partition is chosen in strips of 128 rows. Once the estimated size passes 1.6 times what is left, the top is coded to be sure, and the rest is not analysed.
+- **Arithmetic coder:** a shift in place of a 128-bit division, as the total is always 4096.
+
+**Tried and dropped:** always coding the top eighth first (cost 4% where photo tiles win, and missed photos further down); writing the coder's bits in runs (no gain); `-O3` and `-mcpu` (no gain).
+
+## Faster GSH1 encoding, fourth round: no numpy in the hot path (23 December)
+
+Same files, less work. Against commit d0ab6ae: the same 66 files byte-identical and decoded, with the NEON code and with the plain loops (`-DGSMIX_SCALAR`).
+
+Instructions, one thread:
+
+| Pictures | Before (10⁹) | After (10⁹) | Factor | Factor, plain loops |
+|---|---|---|---|---|
+| 14 real screenshots, steps 5 and 16 | 423 | 276 | 1.53 | 1.32 |
+| 8 fade screens, steps 5 and 16 | 315 | 215 | 1.47 | 1.33 |
+| 5 others, steps 5 and 16 | 53 | 35 | 1.49 | 1.32 |
+| 4 photo crops, 3 steps | 465 | 403 | 1.15 | 0.99 |
+| 3838 × 2070, screens, step 5 | 383 | 252 | 1.52 | |
+| 3838 × 2070, screens and photos, step 5 | 892 | 658 | 1.36 | |
+
+The plain-loops column compares with the old NEON build, so the real gain there is larger.
+
+Seconds at 3838 × 2070 for the encoder **before** this round (load average 4 at the start):
+
+| Picture | Workers | Wall-clock s | CPU s | Peak memory, MB |
+|---|---|---|---|---|
+| screens | 1 | 33.5 | 32.6 | 1255 |
+| screens | 4 | 25.9 | 52.8 | 1218 |
+| mixed | 1 | 116.6 | 90.4 | 1185 |
+| mixed | 4 | 46.5 | 114.7 | 1666 |
+
+The seconds after it are not known yet: another project was being built during that run (even the unchanged decoder took twice as long).
+
+- **Partition cost, transforms and decoded picture** (`native/cpp/tree_enc.hpp`, encoder only): were numpy in `tree.choose_rows`, `tree.gather` and `resid._reconstruct_tree`. Only the transforms that a leaf uses are computed, blocks of zeros are skipped, and a block's code length takes one logarithm of a product instead of one per coefficient. The numpy versions stay: the decoder uses them, so each decode checks the native code.
+- **Rounding ties:** at steps such as 5 and 14, coefficients of exactly half a step are common, and the last bit of the DCT decides which way they go. A faster DCT changed 10 of the 66 files by a few bytes. `tree_gather` therefore adds in the order of numpy's matrix product on a Mac (Accelerate, found by trial: fused multiply-add, k upwards; even and odd k apart for size 4 and the first pass of size 8). The partition cost uses the faster DCT, as nothing ties there. Other machines have another BLAS, so files made on Windows may differ from older Windows files by a few bytes; they decode the same everywhere.
+- **Colour-index choice** (`pal.hpp`): an option is no longer priced to its end once its running cost passes the best one.
+- **Scores and joins** (`hybrid.py`): `cv2.norm` and `np.copyto`; exact, as the sums are whole numbers.
+
+**Tried and dropped:** only half of the symmetric sums in the loop filter fit (no gain).

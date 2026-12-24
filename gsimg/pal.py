@@ -35,21 +35,32 @@ NEAR_MAGIC = {2: b"GSP4", 3: b"GSP5"}   # GSP2 / GSP3 + uint8 near after the hea
 BSYM_MAGIC = {2: b"GSP6", 3: b"GSP7"}   # GSP4 / GSP5 + blend symbol
 HAS_NEAR = (b"GSP4", b"GSP5", b"GSP6", b"GSP7")
 HEAD = struct.Struct("<4sHHf")
+# lossy: lam times these on pixels 1..6 levels from the nearer of W / N, and on pixels further away
+# (an error on a flat pixel is copied on by its neighbours, one on an edge is not)
+FADE_LAM, EDGE_LAM = 3.0, 6.0
 
 if ac.NATIVE:
     _v, _l = ctypes.c_void_p, ctypes.c_int64
     ac._lib.pal_put.restype = _l
     ac._lib.pal_put.argtypes = [_v, _l, _l, _v, _v, ctypes.c_double, ctypes.c_int, _v, _v, ctypes.c_int, ctypes.c_int]
+    if not hasattr(ac._lib, "pal_put3"):
+        raise ImportError("gsimg/ac_native.dll is older than gsimg/ac_native.cpp: build it again (see README, Run)")
+    ac._lib.pal_put3.restype = _l
+    ac._lib.pal_put3.argtypes = ac._lib.pal_put.argtypes + [ctypes.c_double, ctypes.c_double, _v, _v, ctypes.c_double]
     ac._lib.pal_get.restype = _l
     ac._lib.pal_get.argtypes = [_v, _l, _l, _v, _v, ctypes.c_int, _v, ctypes.c_int]
 
 
-def encode(img, lam=0.0, magic=MAGIC, skip=None, cost=None, near=0, rare=0, bsym=False):
+def encode(img, lam=0.0, magic=MAGIC, skip=None, cost=None, near=0, rare=0, bsym=False, fade=None, edge=None,
+           stop=None):
     """img uint8 H x W x 3; skip: optional H x W bool, pixels left out (hybrid);
     cost: optional H x W float32 array, filled with the bits spent per pixel;
     near > 0: a new colour may be snapped to multiples of 2 near + 1 (GSP4 / GSP5),
     if it has at most rare pixels in the picture (rare 0: any);
-    bsym: blend symbol (GSP6 / GSP7).
+    bsym: blend symbol (GSP6 / GSP7);
+    fade, edge: factors on lam (default FADE_LAM, EDGE_LAM; 1 and 1 give the files of before 23 December).
+    stop: optional (limit, own, k), the first two float64 arrays of one element: gives up and
+    returns None once own + squared error + k * bytes passes limit (both may change meanwhile).
     Returns (bytes, the decoded picture; skipped pixels as given)."""
     magic = magic or (b"GSP3" if lam == 0 else b"GSP2")
     if bsym:
@@ -60,18 +71,25 @@ def encode(img, lam=0.0, magic=MAGIC, skip=None, cost=None, near=0, rare=0, bsym
     H, W, _ = rgb.shape
     ids = np.zeros((H, W), np.int32)
     enc = ac.Encoder()
-    ac._lib.pal_put(enc.h, H, W, rgb.ctypes.data, ids.ctypes.data, float(lam), VERSION[magic], _skip(skip, H, W),
-                    None if cost is None else cost.ctypes.data, int(near), int(rare))
+    skip = _skip(skip, H, W)
+    limit, own, k = stop or (None, None, 0.0)
+    n = ac._lib.pal_put3(enc.h, H, W, rgb.ctypes.data, ids.ctypes.data, float(lam), VERSION[magic], _ptr(skip),
+                         None if cost is None else cost.ctypes.data, int(near), int(rare),
+                         float(FADE_LAM if fade is None else fade), float(EDGE_LAM if edge is None else edge),
+                         _ptr(limit), _ptr(own), float(k))
+    if n < 0:
+        return None
     nb = bytes([near]) if magic in HAS_NEAR else b""
     return HEAD.pack(magic, H, W, float(lam)) + nb + enc.finish(), rgb
 
 
 def _skip(skip, H, W):
-    if skip is None:
-        return None
-    global _keep
-    _keep = np.ascontiguousarray(skip, np.uint8).reshape(H, W)
-    return _keep.ctypes.data
+    """skip as the native coder reads it. The caller keeps the array alive during the call."""
+    return None if skip is None else np.ascontiguousarray(skip, np.uint8).reshape(H, W)
+
+
+def _ptr(a):
+    return None if a is None else a.ctypes.data
 
 
 def decode(buf, skip=None):
@@ -81,5 +99,6 @@ def decode(buf, skip=None):
     ids = np.zeros((H, W), np.int32)
     near = buf[HEAD.size] if magic in HAS_NEAR else 0
     dec = ac.Decoder(bytes(buf[HEAD.size + (magic in HAS_NEAR):]))
-    ac._lib.pal_get(dec.h, H, W, rgb.ctypes.data, ids.ctypes.data, VERSION[magic], _skip(skip, H, W), near)
+    skip = _skip(skip, H, W)
+    ac._lib.pal_get(dec.h, H, W, rgb.ctypes.data, ids.ctypes.data, VERSION[magic], _ptr(skip), near)
     return rgb
